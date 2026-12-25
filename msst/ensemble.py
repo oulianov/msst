@@ -2,34 +2,41 @@
 __author__ = 'Roman Solovyev (ZFTurbo): https://github.com/ZFTurbo/'
 
 import os
-import librosa
 import soundfile as sf
 import numpy as np
 import argparse
+import torch
+
+from msst.utils.audio_utils import load_audio
 
 
 def stft(wave, nfft, hl):
-    wave_left = np.asfortranarray(wave[0])
-    wave_right = np.asfortranarray(wave[1])
-    spec_left = librosa.stft(wave_left, n_fft=nfft, hop_length=hl)
-    spec_right = librosa.stft(wave_right, n_fft=nfft, hop_length=hl)
-    spec = np.asfortranarray([spec_left, spec_right])
-    return spec
+    wave = torch.from_numpy(np.array(wave))
+    window = torch.hann_window(nfft, dtype=wave.dtype)
+    spec = torch.stft(wave, nfft, hl, window=window, pad_mode="constant", return_complex=True)
+    return spec.numpy()
 
 
 def istft(spec, hl, length):
-    spec_left = np.asfortranarray(spec[0])
-    spec_right = np.asfortranarray(spec[1])
-    wave_left = librosa.istft(spec_left, hop_length=hl, length=length)
-    wave_right = librosa.istft(spec_right, hop_length=hl, length=length)
-    wave = np.asfortranarray([wave_left, wave_right])
-    return wave
+    # Not torch.istft: it refuses some lengths, where the window nearly vanishes at the last sample.
+    nfft = 2 * (spec.shape[-2] - 1)
+    window = torch.hann_window(nfft, dtype=torch.float64).numpy()
+    frames = np.fft.irfft(spec, axis=-2) * window[:, None]
+    total = max(nfft + hl * (spec.shape[-1] - 1), nfft // 2 + length)
+    wave = np.zeros((*spec.shape[:-2], total))
+    weight = np.zeros(total)
+    for i in range(spec.shape[-1]):
+        wave[..., i * hl:i * hl + nfft] += frames[..., i]
+        weight[i * hl:i * hl + nfft] += window ** 2
+    covered = weight > np.finfo(np.float32).tiny
+    wave[..., covered] /= weight[covered]
+    return wave[..., nfft // 2:nfft // 2 + length].astype(np.float32)
 
 
 def absmax(a, *, axis):
     dims = list(a.shape)
     dims.pop(axis)
-    indices = np.ogrid[tuple(slice(0, d) for d in dims)]
+    indices = list(np.ogrid[tuple(slice(0, d) for d in dims)])
     argmax = np.abs(a).argmax(axis=axis)
     indices.insert((len(a.shape) + axis) % len(a.shape), argmax)
     return a[tuple(indices)]
@@ -38,7 +45,7 @@ def absmax(a, *, axis):
 def absmin(a, *, axis):
     dims = list(a.shape)
     dims.pop(axis)
-    indices = np.ogrid[tuple(slice(0, d) for d in dims)]
+    indices = list(np.ogrid[tuple(slice(0, d) for d in dims)])
     argmax = np.abs(a).argmin(axis=axis)
     indices.insert((len(a.shape) + axis) % len(a.shape), argmax)
     return a[tuple(indices)]
@@ -148,7 +155,8 @@ def ensemble_files(args):
             print('Error. Can\'t find file: {}. Check paths.'.format(f))
             exit()
         print('Reading file: {}'.format(f))
-        wav, sr = librosa.load(f, sr=None, mono=False)
+        wav, sr = load_audio(f)
+        wav = np.atleast_2d(wav)
         # wav, sr = sf.read(f)
         print("Waveform shape: {} sample rate: {}".format(wav.shape, sr))
         data.append(wav)

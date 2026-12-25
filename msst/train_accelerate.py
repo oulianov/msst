@@ -26,7 +26,7 @@ from accelerate import Accelerator
 from msst.utils.dataset import MSSDataset
 from msst.utils.model_utils import demix, prefer_target_instrument, load_not_compatible_weights
 from msst.utils.metrics import sdr
-from msst.utils.settings import manual_seed, get_model_from_config
+from msst.utils.settings import INTERNAL_LOSS_MODELS, manual_seed, get_model_from_config
 from msst.utils.losses import masked_loss
 import warnings
 
@@ -34,6 +34,7 @@ warnings.filterwarnings("ignore")
 
 
 def valid(model, valid_loader, args, config, device, verbose=False):
+    model.eval()
     instruments = prefer_target_instrument(config)
 
     all_sdr = dict()
@@ -89,7 +90,7 @@ class MSSValidationDataset(torch.utils.data.Dataset):
 
 
 def train_model(args):
-    accelerator = Accelerator()
+    accelerator = Accelerator(step_scheduler_with_optimizer=False)
     device = accelerator.device
 
     parser = argparse.ArgumentParser()
@@ -101,7 +102,7 @@ def train_model(args):
     parser.add_argument("--dataset_type", type=int, default=1, help="Dataset type. Must be one of: 1, 2, 3 or 4. Details here: https://github.com/ZFTurbo/Music-Source-Separation-Training/blob/main/docs/dataset_types.md")
     parser.add_argument("--valid_path", nargs="+", type=str, help="validation data paths. You can provide several folders.")
     parser.add_argument("--num_workers", type=int, default=0, help="dataloader num_workers")
-    parser.add_argument("--pin_memory", type=bool, default=False, help="dataloader pin_memory")
+    parser.add_argument("--pin_memory", action='store_true', help="dataloader pin_memory")
     parser.add_argument("--seed", type=int, default=0, help="random seed")
     parser.add_argument("--device_ids", nargs='+', type=int, default=[0], help='list of gpu ids')
     parser.add_argument("--use_multistft_loss", action='store_true', help="Use MultiSTFT Loss (from auraloss package)")
@@ -169,12 +170,8 @@ def train_model(args):
 
     if args.start_check_point != '':
         accelerator.print('Start from checkpoint: {}'.format(args.start_check_point))
-        if 1:
-            load_not_compatible_weights(model, args.start_check_point, verbose=False)
-        else:
-            model.load_state_dict(
-                torch.load(args.start_check_point)
-            )
+        checkpoint = torch.load(args.start_check_point, weights_only=False, map_location='cpu')
+        load_not_compatible_weights(model, checkpoint, verbose=False)
 
     optim_params = dict()
     if 'optimizer' in config:
@@ -190,7 +187,12 @@ def train_model(args):
     elif config.training.optimizer == 'rmsprop':
         optimizer = RMSprop(model.parameters(), lr=config.training.lr, **optim_params)
     elif config.training.optimizer == 'prodigy':
-        from prodigyopt import Prodigy
+        # In-repo multi-tensor version of prodigyopt 1.1.2 (same math and checkpoint state, much faster step);
+        # prodigyopt itself is only needed for FSDP
+        if optim_params.get('fsdp_in_use', False):
+            from prodigyopt import Prodigy
+        else:
+            from msst.utils.prodigy import Prodigy
         # you can choose weight decay value based on your problem, 0 by default
         # We recommend using lr=1.0 (default) for all networks.
         optimizer = Prodigy(model.parameters(), lr=config.training.lr, **optim_params)
@@ -277,11 +279,13 @@ def train_model(args):
             y = batch
             x = mixes
 
-            if args.model_type in ['mel_band_roformer', 'bs_roformer', 'bs_mamba2', 'mel_band_conformer', 'bs_conformer']:
+            if args.model_type in INTERNAL_LOSS_MODELS:
                 # loss is computed in forward pass
                 loss = model(x, y)
             else:
                 y_ = model(x)
+                if y_.ndim == y.ndim - 1 and y.shape[1] == 1:
+                    y_ = y_.unsqueeze(1)
                 if args.use_multistft_loss:
                     y1_ = torch.reshape(y_, (y_.shape[0], y_.shape[1] * y_.shape[2], y_.shape[3]))
                     y1 = torch.reshape(y, (y.shape[0], y.shape[1] * y.shape[2], y.shape[3]))
@@ -370,7 +374,7 @@ def train_model(args):
                     accelerator.save(unwrapped_model.state_dict(), store_path)
                 best_sdr = sdr_avg
 
-            scheduler.step(sdr_avg)
+        scheduler.step(sdr_avg)
 
         sdr_list = None
         accelerator.wait_for_everyone()

@@ -5,7 +5,68 @@ import soundfile as sf
 import matplotlib.pyplot as plt
 from typing import Dict, Tuple, Optional
 
+import torch
 import torch.distributed as dist
+
+from msst.utils.mel import hz_to_mel, mel_filters
+
+
+def resample_audio(audio: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
+    """Resample along the last axis, keeping the dtype. Returns ceil(length * ratio) samples."""
+    if orig_sr == target_sr:
+        return audio
+    import torchaudio
+
+    # torchaudio's equivalent of resampy's "kaiser_best"
+    return torchaudio.functional.resample(
+        torch.from_numpy(np.ascontiguousarray(audio)),
+        orig_sr,
+        target_sr,
+        lowpass_filter_width=64,
+        rolloff=0.9475937167399596,
+        resampling_method="sinc_interp_kaiser",
+        beta=14.769656459379492,
+    ).numpy()
+
+
+def load_audio(path: str, sample_rate: Optional[int] = None) -> Tuple[np.ndarray, int]:
+    """
+    Read a file as float32, shaped (time,) if mono and (channels, time) otherwise,
+    resampled to `sample_rate` if given. Returns the waveform and its sample rate.
+    """
+    audio, sr = sf.read(path, dtype='float32')
+    audio = audio.T
+    if sample_rate is None:
+        return audio, sr
+    return resample_audio(audio, sr, sample_rate), sample_rate
+
+
+def _magnitude_spectrogram(mono: np.ndarray, n_fft: int = 2048, hop_length: int = 512) -> np.ndarray:
+    signal = torch.from_numpy(np.array(mono, dtype=np.float32))
+    window = torch.hann_window(n_fft)
+    return torch.stft(signal, n_fft, hop_length, window=window, pad_mode='constant', return_complex=True).abs().numpy()
+
+
+def _power_to_db(power: np.ndarray, top_db: float = 80.0) -> np.ndarray:
+    """Decibels relative to the loudest bin, floored at -top_db."""
+    floor = 1e-10
+    db = 10.0 * np.log10(np.maximum(floor, power)) - 10.0 * np.log10(np.maximum(floor, power.max()))
+    return np.maximum(db, db.max() - top_db)
+
+
+def _plot_mel_spectrogram(ax, mono: np.ndarray, sample_rate: int, n_mels: int = 128):
+    """Draw a mel spectrogram in dB on `ax`, with one row per mel band and ticks in Hz."""
+    power = _magnitude_spectrogram(mono) ** 2
+    mel_db = _power_to_db(mel_filters(sr=sample_rate, n_fft=2048, n_mels=n_mels) @ power)
+    top_mel = hz_to_mel(sample_rate / 2)[0]
+    img = ax.imshow(
+        mel_db, cmap='plasma', origin='lower', aspect='auto',
+        extent=(0, len(mono) / sample_rate, 0, top_mel),
+    )
+    ticks = [hz for hz in (0, 512, 1024, 2048, 4096, 8192, 16384) if hz <= sample_rate / 2]
+    ax.set_yticks(hz_to_mel(ticks), labels=[str(hz) for hz in ticks])
+    ax.set(xlabel='Time (s)', ylabel='Hz')
+    return img
 
 
 def read_audio_transposed(path: str, instr: Optional[str] = None, skip_err: bool = False) -> Tuple[Optional[np.ndarray], Optional[int]]:
@@ -107,23 +168,17 @@ def draw_spectrogram(waveform: np.ndarray, sample_rate: int, length: float, outp
         None
     """
 
-    import librosa.display
-
     # Cut only required part of spectorgram
     x = waveform[:int(length * sample_rate), :]
-    X = librosa.stft(x.mean(axis=-1))  # perform short-term fourier transform on mono signal
-    Xdb = librosa.amplitude_to_db(np.abs(X), ref=np.max)  # convert an amplitude spectrogram to dB-scaled spectrogram.
+    mono = x.mean(axis=-1)
+    Xdb = _power_to_db(_magnitude_spectrogram(mono) ** 2)
     fig, ax = plt.subplots()
     # plt.figure(figsize=(30, 10))  # initialize the fig size
-    img = librosa.display.specshow(
-        Xdb,
-        cmap='plasma',
-        sr=sample_rate,
-        x_axis='time',
-        y_axis='linear',
-        ax=ax
+    img = ax.imshow(
+        Xdb, cmap='plasma', origin='lower', aspect='auto',
+        extent=(0, len(mono) / sample_rate, 0, sample_rate / 2),
     )
-    ax.set(title='File: ' + os.path.basename(output_file))
+    ax.set(xlabel='Time (s)', ylabel='Hz', title='File: ' + os.path.basename(output_file))
     fig.colorbar(img, ax=ax, format="%+2.f dB")
     if output_file is not None:
         plt.savefig(output_file)
@@ -154,8 +209,6 @@ def draw_2_mel_spectrogram(
     Returns:
         None
     """
-    import librosa.display
-
     # Prepare both waveforms
     waveforms = [estimates_waveform, track_waveform]
     titles = ["Estimated", "Original"]
@@ -183,23 +236,7 @@ def draw_2_mel_spectrogram(
     for i, ((mono_signal, effective_sr), title) in enumerate(
         zip(processed_waveforms, titles)
     ):
-        # Compute mel-spectrogram with reduced number of mel bins
-        S = librosa.feature.melspectrogram(
-            y=mono_signal,
-            sr=effective_sr,
-            n_mels=128
-        )
-        S_db = librosa.power_to_db(S, ref=np.max)
-
-        # Plot mel-spectrogram
-        img = librosa.display.specshow(
-            S_db,
-            cmap="plasma",
-            sr=effective_sr,
-            x_axis="time",
-            y_axis="mel",
-            ax=axes_spec[i]
-        )
+        _plot_mel_spectrogram(axes_spec[i], mono_signal, effective_sr)
         axes_spec[i].set_title(
             f"Mel-spectrogram: {title}",
             fontsize=14,
@@ -313,30 +350,12 @@ def draw_mel_spectrogram(waveform: np.ndarray, sample_rate: int, length: float, 
         None
     """
 
-    import librosa.display
-
     # Cut only required part of spectrogram
     x = waveform
 
-    # Compute mel-spectrogram instead of STFT
-    S = librosa.feature.melspectrogram(
-        y=x.mean(axis=-1),  # mono signal
-        sr=sample_rate
-    )
-
-    # Convert to dB scale
-    S_db = librosa.power_to_db(S, ref=np.max)
-
     fig, ax = plt.subplots()
     try:
-        img = librosa.display.specshow(
-            S_db,
-            cmap='plasma',
-            sr=sample_rate,
-            x_axis='time',
-            y_axis='mel',
-            ax=ax
-        )
+        img = _plot_mel_spectrogram(ax, x.mean(axis=-1), sample_rate)
         ax.set(title='Mel-spectrogram: ' + os.path.basename(output_file))
         fig.colorbar(img, ax=ax, format="%+2.f dB")
         if output_file is not None:

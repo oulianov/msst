@@ -5,7 +5,7 @@ from torch import nn, einsum, tensor, Tensor
 from torch.nn import Module, ModuleList
 import torch.nn.functional as F
 
-from msst.models.bs_roformer.attend import Attend
+from msst.models.bs_roformer.attend import Attend, import_pope
 
 from torch.utils.checkpoint import checkpoint
 
@@ -16,15 +16,6 @@ from rotary_embedding_torch import RotaryEmbedding
 
 from einops import rearrange, pack, unpack
 from einops.layers.torch import Rearrange
-
-try:
-    from PoPE_pytorch import PoPE, flash_attn_with_pope
-
-    _HAS_POPE = True
-except Exception:
-    PoPE = None
-    flash_attn_with_pope = None
-    _HAS_POPE = False
 
 # helper functions
 
@@ -131,8 +122,7 @@ class Attention(Module):
         if exists(self.pope_embed):
             if self.sage_attention:
                 raise RuntimeError("sage_attention=True is not supported with PoPE attention.")
-            assert _HAS_POPE, "PoPE requested but PoPE_pytorch is not installed"
-            out = flash_attn_with_pope(
+            out = import_pope().flash_attn_with_pope(
                 q, k, v, pos_emb=self.pope_embed(q.shape[-2]), softmax_scale=self.scale
             )
         elif exists(self.rotary_embed):
@@ -454,7 +444,7 @@ class BSRoformer(Module):
         )
 
         if use_pope:
-            assert _HAS_POPE, "PoPE requested but PoPE_pytorch is not installed"
+            PoPE = import_pope().PoPE
             time_pope_embed = PoPE(dim=dim_head, heads=heads)
             freq_pope_embed = PoPE(dim=dim_head, heads=heads)
             time_rotary_embed = None
@@ -691,7 +681,7 @@ class BSRoformer(Module):
 
         if self.zero_dc:
             # whether to dc filter
-            stft_repr = stft_repr.index_fill(1, tensor(0, device=device), 0.0)
+            stft_repr[:, 0] = 0.0
 
         try:
             recon_audio = torch.istft(

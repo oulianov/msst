@@ -6,6 +6,7 @@ import torch
 import torch.nn.functional as F
 from packaging import version
 from torch import einsum, nn
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 # constants
 
@@ -13,6 +14,12 @@ FlashAttentionConfig = namedtuple(
     "FlashAttentionConfig", ["enable_flash", "enable_math", "enable_mem_efficient"]
 )
 CUDA_SDPA_MAX_BATCH_SIZE = 65535
+CUDNN_FIRST_BACKENDS = [
+    SDPBackend.CUDNN_ATTENTION,
+    SDPBackend.FLASH_ATTENTION,
+    SDPBackend.EFFICIENT_ATTENTION,
+    SDPBackend.MATH,
+]
 
 # helpers
 
@@ -39,6 +46,15 @@ def once(fn):
     return inner
 
 
+def import_pope():
+    """Load PoPE_pytorch only for models that use it: it pulls in einx and torch._dynamo."""
+    try:
+        import PoPE_pytorch
+    except Exception as exc:
+        raise ImportError("PoPE requested but PoPE_pytorch is not installed") from exc
+    return PoPE_pytorch
+
+
 print_once = once(print)
 print_sage_attention_once = once(print)
 print_attention_split_once = once(print)
@@ -47,6 +63,10 @@ print_attention_split_once = once(print)
 
 
 class Attend(nn.Module):
+    # Upstream tries cuDNN's kernel first at inference. It is off here because it
+    # changes which kernel, and so which rounding, existing models run with.
+    prefer_cudnn = False
+
     def __init__(
         self,
         dropout=0.0,
@@ -72,6 +92,13 @@ class Attend(nn.Module):
         self.cuda_config = None
 
         if not torch.cuda.is_available() or not flash:
+            return
+
+        if torch.version.hip is not None:
+            print_once(
+                "ROCm/HIP GPU detected, enabling flash, mem efficient, and math attention if input tensor is on cuda"
+            )
+            self.cuda_config = FlashAttentionConfig(True, True, True)
             return
 
         device_properties = torch.cuda.get_device_properties(torch.device("cuda"))
@@ -107,9 +134,14 @@ class Attend(nn.Module):
 
         config = self.cuda_config if is_cuda else self.cpu_config
 
+        if is_cuda and self.prefer_cudnn and not self.training:
+            kernels = sdpa_kernel(CUDNN_FIRST_BACKENDS, set_priority=True)
+        else:
+            kernels = torch.backends.cuda.sdp_kernel(**config._asdict())
+
         # pytorch 2.0 flash attn: q, k, v, mask, dropout, softmax_scale
 
-        with torch.backends.cuda.sdp_kernel(**config._asdict()):
+        with kernels:
             dropout_p = self.dropout if self.training else 0.0
             # RoFormer packs audio batch * STFT frames into the attention batch.
             # CUDA fused SDPA kernels cannot launch a grid with batch > 65535.

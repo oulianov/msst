@@ -4,16 +4,16 @@ version = "0.1.0"
 description = "Training and inference code for music source separation experiments."
 readme = "README.md"
 requires-python = ">=3.10,<3.13"
-license = "MIT"
-license-files = ["LICENSE"]
+license = "MIT AND CC-BY-NC-4.0"  # CC-BY-NC-4.0: third-party msst/models/deformer only
+license-files = ["LICENSE", "msst/models/deformer/LICENSE"]
 authors = [{ name = "Roman Solovyev (ZFTurbo)" }]
 keywords = []
 classifiers = []
 dependencies = [
   "PyYAML",
   "beartype==0.14.1",
+  "filelock>=3.12",
   "huggingface-hub>=0.23.0",
-  "librosa>=0.9.2",
   "loralib>=0.1.2",
   "matplotlib",
   "ml-collections>=1.1.0",
@@ -21,7 +21,7 @@ dependencies = [
   "omegaconf>=2.2.3",
   "pandas>=2.3.3",
   "pedalboard~=0.8.1",
-  "pytorch-optimizer>=3.8.2",
+  "pytorch-optimizer>=3.8.2,<3.10",
   "requests",
   "rotary-embedding-torch==0.3.5",
   "scipy>=1.10.1",
@@ -45,8 +45,8 @@ accelerate = ["accelerate", "huggingface-hub>=0.23.0"]
 lora-loralib = ["loralib"]
 lora-peft = ["peft"]
 optimizer-8bit = ["bitsandbytes ; platform_system == 'Linux' and platform_machine == 'x86_64'"]
-optimizer-muon = ["pytorch-optimizer"]
-optimizer-prodigy = ["prodigyopt"]
+optimizer-muon = ["pytorch-optimizer>=3.8.2,<3.10"]
+optimizer-prodigy = ["prodigyopt>=1.1.2"]
 sageattention = ["sageattention ; platform_system == 'Linux' and platform_machine == 'x86_64'"]
 scheduler = ["transformers"]
 stream = ["keyboard", "pyaudio; python_version < '3.14'"]
@@ -123,6 +123,15 @@ mel_band_roformer_experimental = [
   "rotary-embedding-torch"
 ]
 moises_light = ["moises-light"]
+sc_former_fission = [
+  "beartype",
+  "einops",
+  "packaging",
+  "rotary-embedding-torch",
+  "safetensors",
+  "timm>=1.0",
+  "torchaudio"
+]
 scnet = []
 scnet_masked = []
 scnet_tran = ["einops", "rotary-embedding-torch", "packaging"]
@@ -132,6 +141,15 @@ scnet_unofficial = [
   "mamba-ssm ; platform_system == 'Linux' and platform_machine == 'x86_64'"
 ]
 segm_models = ["segmentation-models-pytorch", "timm"]
+stem_fission = [
+  "beartype",
+  "einops",
+  "packaging",
+  "rotary-embedding-torch",
+  "safetensors",
+  "timm>=1.0",
+  "torchaudio"
+]
 swin_upernet = ["transformers"]
 torchseg = ["torchseg", "timm"]
 

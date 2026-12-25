@@ -3,6 +3,7 @@ __author__ = 'Roman Solovyev (ZFTurbo): https://github.com/ZFTurbo/'
 
 
 import os
+import tempfile
 import random
 import numpy as np
 import torch
@@ -281,6 +282,10 @@ class MSSDataset(torch.utils.data.Dataset):
                 if self.verbose and should_print:
                     print('Found tracks for {} in dataset: {}'.format(instr, len(metadata[instr])))
         self.metadata = metadata
+        if isinstance(self.metadata, list):
+            self.track_lengths_dict = {path: length for path, length in self.metadata}
+        else:
+            self.track_lengths_dict = {}
         self.chunk_size = config.audio.chunk_size
         self.min_mean_abs = config.audio.min_mean_abs
         self.do_chunks = config.training.get('precompute_chunks', False) and float(self.min_mean_abs) > 0
@@ -306,7 +311,10 @@ class MSSDataset(torch.utils.data.Dataset):
         else:  # type 4 or 6
             if self.do_chunks:
                 track_path, offset = self.chunks_metadata[np.random.randint(len(self.chunks_metadata))]
-                res = self._load_chunk_by_offset(track_path, offset)
+                if self.dataset_type == 6:
+                    res, mix = self._load_chunk_by_offset(track_path, offset, load_mix=True)
+                else:
+                    res = self._load_chunk_by_offset(track_path, offset)
             else:
                 if self.dataset_type == 6:
                     res, mix = self.load_aligned_data()
@@ -463,11 +471,7 @@ class MSSDataset(torch.utils.data.Dataset):
         track_path = random.choice(self.class_to_tracks[instr])
 
         # Find track length
-        track_length = None
-        for path, length in self.metadata:
-            if path == track_path:
-                track_length = length
-                break
+        track_length = self.track_lengths_dict.get(track_path)
 
         if track_length is None:
             raise RuntimeError(f"Track length not found: {track_path}")
@@ -730,7 +734,13 @@ class MSSDataset(torch.utils.data.Dataset):
         if os.path.isfile(self.metadata_path):
             if self.verbose and should_print:
                 print('Found metadata cache file: {}'.format(self.metadata_path))
-            old_metadata = pickle.load(open(self.metadata_path, 'rb'))
+            try:
+                with open(self.metadata_path, 'rb') as cache_file:
+                    old_metadata = pickle.load(cache_file)
+            except (EOFError, pickle.UnpicklingError):
+                if should_print:
+                    print(f'Invalid metadata cache; rebuilding: {self.metadata_path}')
+                return track_paths, metadata
         else:
             return track_paths, metadata
 
@@ -839,7 +849,7 @@ class MSSDataset(torch.utils.data.Dataset):
             if type(self.data_path) != list:
                 data_path = [self.data_path]
 
-            metadata = dict()
+            metadata = {instr: [] for instr in self.instruments}
             for i in range(len(self.data_path)):
                 if self.verbose and should_print:
                     print('Reading tracks from: {}'.format(self.data_path[i]))
@@ -852,9 +862,9 @@ class MSSDataset(torch.utils.data.Dataset):
                         print('Tracks found for {}: {}'.format(instr, len(part)))
                 for instr in self.instruments:
                     part = df[df['instrum'] == instr].copy()
-                    metadata[instr] = []
                     track_paths = list(part['path'].values)
-                    track_paths, metadata[instr] = self.read_from_metadata_cache(track_paths, instr)
+                    track_paths, cached = self.read_from_metadata_cache(track_paths, instr)
+                    metadata[instr].extend(cached)
 
                     pbar = tqdm(track_paths) if should_print else track_paths
                     for path in pbar:
@@ -880,7 +890,15 @@ class MSSDataset(torch.utils.data.Dataset):
             exit()
 
         # Save metadata
-        pickle.dump(metadata, open(self.metadata_path, 'wb'))
+        temporary_cache = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=os.path.dirname(self.metadata_path) or '.', delete=False) as cache_file:
+                temporary_cache = cache_file.name
+                pickle.dump(metadata, cache_file)
+            os.replace(temporary_cache, self.metadata_path)
+        finally:
+            if temporary_cache and os.path.exists(temporary_cache):
+                os.unlink(temporary_cache)
         return metadata
 
 
@@ -889,9 +907,11 @@ class MSSDataset(torch.utils.data.Dataset):
         while True:
             if self.dataset_type in [1, 4, 5, 6, 7]:
                 track_path, track_length = random.choice(metadata)
+                found_any = False
                 for extension in self.file_types:
                     path_to_audio_file = track_path + '/{}.{}'.format(instr, extension)
                     if os.path.isfile(path_to_audio_file):
+                        found_any = True
                         try:
                             source = load_chunk(path_to_audio_file, track_length, self.chunk_size)
                         except Exception as e:
@@ -900,6 +920,11 @@ class MSSDataset(torch.utils.data.Dataset):
                                 print('Error: {} Path: {}'.format(e, path_to_audio_file))
                             source = np.zeros((2, self.chunk_size), dtype=np.float32)
                         break
+                if not found_any:
+                    raise FileNotFoundError(
+                        f"Required stem '{instr}' not found in track folder '{track_path}' "
+                        f"with extensions {self.file_types}. "
+                    )
             else:
                 track_path, track_length = random.choice(metadata[instr])
                 try:
@@ -944,7 +969,7 @@ class MSSDataset(torch.utils.data.Dataset):
         return res
 
 
-    def _load_chunk_by_offset(self, track_path, offset):
+    def _load_chunk_by_offset(self, track_path, offset, load_mix=False):
         """Load specific chunk by track path and offset"""
         should_print = (not dist.is_initialized() or dist.get_rank() == 0)
         res = []
@@ -955,11 +980,7 @@ class MSSDataset(torch.utils.data.Dataset):
                 if os.path.isfile(path_to_audio_file):
                     try:
                         # Get track length from metadata
-                        track_length = None
-                        for path, length in self.metadata:
-                            if path == track_path:
-                                track_length = length
-                                break
+                        track_length = self.track_lengths_dict.get(track_path)
 
                         if track_length is None:
                             source = np.zeros((2, self.chunk_size), dtype=np.float32)
@@ -977,10 +998,27 @@ class MSSDataset(torch.utils.data.Dataset):
 
         res = np.stack(res, axis=0)
 
+        if load_mix:
+            mix = None
+            for extension in self.file_types:
+                path_to_mix_file = track_path + '/mixture.{}'.format(extension)
+                if os.path.isfile(path_to_mix_file):
+                    try:
+                        track_length = self.track_lengths_dict.get(track_path)
+                        mix = load_chunk(path_to_mix_file, track_length, self.chunk_size, offset=offset)
+                    except Exception as e:
+                        if should_print:
+                            print('Error loading mix: {} Path: {}'.format(e, path_to_mix_file))
+                    break
+            if mix is None:
+                mix = res.sum(0)
+
         if self.aug:
             for i, instr in enumerate(self.instruments):
                 res[i] = self.augm_data(res[i], instr)
 
+        if load_mix:
+            return torch.tensor(res, dtype=torch.float32), torch.tensor(mix, dtype=torch.float32)
         return torch.tensor(res, dtype=torch.float32)
 
 
@@ -1060,7 +1098,7 @@ class MSSDataset(torch.utils.data.Dataset):
         source_shape = source.shape
         applied_augs = []
         if 'all' in self.config['augmentations']:
-            augs = self.config['augmentations']['all']
+            augs = dict(self.config['augmentations']['all'])
         else:
             augs = dict()
 

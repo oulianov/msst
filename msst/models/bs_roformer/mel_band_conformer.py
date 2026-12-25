@@ -17,7 +17,7 @@ from rotary_embedding_torch import RotaryEmbedding
 from einops import rearrange, pack, unpack, reduce, repeat
 from einops.layers.torch import Rearrange
 
-from librosa import filters
+from msst.utils.mel import mel_filters
 
 
 # helper functions
@@ -517,7 +517,7 @@ class MelBandConformer(Module):
 
         freqs = stft_n_fft // 2 + 1
 
-        mel_filter_bank_numpy = filters.mel(sr=sample_rate, n_fft=stft_n_fft, n_mels=num_bands)
+        mel_filter_bank_numpy = mel_filters(sr=sample_rate, n_fft=stft_n_fft, n_mels=num_bands)
         mel_filter_bank = torch.from_numpy(mel_filter_bank_numpy)
 
         mel_filter_bank[0, 0] = mel_filter_bank[0, 1] * 0.25
@@ -681,7 +681,7 @@ class MelBandConformer(Module):
         stft_repr = rearrange(stft_repr, 'b n (f s) t -> (b n s) f t', s=self.audio_channels)
 
         if self.zero_dc:
-            stft_repr = stft_repr.index_fill(1, torch.tensor(0, device=device), 0.)
+            stft_repr[:, 0] = 0.
 
         recon_audio = torch.istft(
             stft_repr,

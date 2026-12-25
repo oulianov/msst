@@ -3,6 +3,7 @@ __author__ = 'Roman Solovyev (ZFTurbo): https://github.com/ZFTurbo/'
 __version__ = '1.0.5'
 
 import argparse
+import math
 import sys
 
 import numpy as np
@@ -16,7 +17,7 @@ from typing import List, Callable, Union
 import torch.distributed as dist
 from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
 
-from msst.utils.settings import get_scheduler, parse_args_train, initialize_environment_ddp, \
+from msst.utils.settings import INTERNAL_LOSS_MODELS, get_amp_dtype, get_scheduler, parse_args_train, initialize_environment_ddp, \
     initialize_environment, get_model_from_config, wandb_init
 from msst.utils.model_utils import save_weights, normalize_batch, \
     save_last_weights, initialize_model_and_device
@@ -27,16 +28,66 @@ import warnings
 
 warnings.filterwarnings("ignore")
 
+
+def update_ema(ema_model, model):
+    """
+    Buffers like rotary 'cached_freqs' are caches created on the first forward (None -> [seq_len, dim]),
+    while AveragedModel copies buffers in place and fails if their number or shapes differ.
+    So bring EMA buffers in line first. (With DataParallel the cache is filled only on replicas,
+    so it never showed up.)
+    """
+    model = getattr(model, 'module', model)
+    ema_buffers = dict(ema_model.module.named_buffers())
+    for name, b in model.named_buffers():
+        b_ema = ema_buffers.get(name)
+        if b_ema is None or b_ema.shape != b.shape:
+            module_name, _, buffer_name = name.rpartition('.')
+            persistent = buffer_name not in model.get_submodule(module_name)._non_persistent_buffers_set
+            ema_model.module.get_submodule(module_name).register_buffer(
+                buffer_name, b.detach().clone(), persistent=persistent)
+    ema_model.update_parameters(model)
+
+
 def forward_step(x, y, active_stem_ids, get_internal_loss, model, multi_loss, device_ids):
     if get_internal_loss:
-        loss =model(x, y, active_stem_ids=active_stem_ids)
+        loss = model(x, y, active_stem_ids=active_stem_ids)
         if isinstance(device_ids, (list, tuple)):
             loss = loss.mean()
         return loss
     else:
         y_ = model(x)
+        if y_.ndim == y.ndim - 1 and y.shape[1] == 1:
+            y_ = y_.unsqueeze(1)
+
+        # Uncomment this if you have problem with gradients with enabled amp
+        if 0:
+            # Temporarily disable AMP (switch to float32) only for loss calculation
+            with torch.cuda.amp.autocast(enabled=False):
+                # Force cast predictions and targets to float32
+                x_float = x.float() if x is not None else None
+                return multi_loss(y_.float(), y.float(), x_float)
+
         return multi_loss(y_, y, x)
 
+
+
+def compute_training_loss(model, config, args, data, device, device_ids, multi_loss, use_amp):
+    normalize = getattr(config.training, 'normalize', False)
+    get_internal_loss = args.model_type in INTERNAL_LOSS_MODELS and not args.use_standard_loss
+    if len(data)==3:
+        batch, mixes, active_stem_ids = data
+    elif len(data)==2:
+        batch, mixes = data
+        active_stem_ids = None
+    else:
+        raise ValueError(f'len data is {len(data)}')
+    x = mixes.to(device)
+    y = batch.to(device)
+
+    if normalize:
+        x, y = normalize_batch(x, y)
+    with torch.autocast(device_type='cuda', dtype=get_amp_dtype(config), enabled=use_amp):
+        return forward_step(x, y, active_stem_ids, get_internal_loss, model, multi_loss, device_ids), None
 
 
 def train_one_epoch(model: torch.nn.Module, config: ConfigDict, args: argparse.Namespace,
@@ -73,22 +124,16 @@ def train_one_epoch(model: torch.nn.Module, config: ConfigDict, args: argparse.N
     model.train()
     if not ddp:
         model.to(device)
+    if ema_model is not None:
+        ema_model.train()  # validation merges loralib weights, unmerge before averaging
+        if not ddp:
+            ema_model.to(device)  # multi-GPU validation leaves it on the CPU
     if should_print:
         print(f'Train epoch: {epoch} Learning rate: {optimizer.param_groups[0]["lr"]}')
         sys.stdout.flush()
     loss_val = 0.
     total = 0
     all_losses[f'epoch_{epoch}'] = []
-
-    normalize = getattr(config.training, 'normalize', False)
-
-    get_internal_loss = (args.model_type in (
-        'mel_band_roformer',
-        'bs_roformer',
-        'bs_mamba2',
-        'mel_band_conformer',
-        'bs_conformer'
-    ) and not args.use_standard_loss)
 
     if ddp:
         pbar = tqdm(train_loader,
@@ -97,28 +142,14 @@ def train_one_epoch(model: torch.nn.Module, config: ConfigDict, args: argparse.N
         pbar = tqdm(train_loader)
 
     for i, data in enumerate(pbar):
-        if len(data)==3:
-            batch, mixes, active_stem_ids = data
-        elif len(data)==2:
-            batch, mixes = data
-            active_stem_ids = None
-        else:
-            raise ValueError(f'len data is {len(data)}')
-        x = mixes.to(device)
-        y = batch.to(device)
-
-        if normalize:
-            x, y = normalize_batch(x, y)
         if safe_mode:
             try:
-                with torch.cuda.amp.autocast(enabled=use_amp):
-                    loss = forward_step(x, y, active_stem_ids, get_internal_loss, model, multi_loss, device_ids)
+                loss, _ = compute_training_loss(model, config, args, data, device, device_ids, multi_loss, use_amp)
             except Exception as e:
                 print(f'Error: {e}')
                 continue
         else:
-            with torch.cuda.amp.autocast(enabled=use_amp):
-                loss = forward_step(x, y, active_stem_ids, get_internal_loss, model, multi_loss, device_ids)
+            loss, _ = compute_training_loss(model, config, args, data, device, device_ids, multi_loss, use_amp)
         loss /= gradient_accumulation_steps
         scaler.scale(loss).backward()
 
@@ -126,19 +157,44 @@ def train_one_epoch(model: torch.nn.Module, config: ConfigDict, args: argparse.N
 
             scaler.unscale_(optimizer)
 
+            grad_norm = None
             if config.training.grad_clip:
-                nn.utils.clip_grad_norm_(model.parameters(), config.training.grad_clip)
+                grad_norm = nn.utils.clip_grad_norm_(model.parameters(), config.training.grad_clip)
 
+            if not scaler.is_enabled():
+                # No GradScaler (fp32 / bfloat16) -> nothing skips a step with inf/nan gradients,
+                # and one such Adam step turns all weights into nan. Skip it like GradScaler does.
+                if grad_norm is not None:
+                    # the total norm from clip_grad_norm_ is non-finite if any gradient is
+                    finite = torch.isfinite(grad_norm)
+                else:
+                    grads = [p.grad for p in model.parameters() if p.grad is not None]
+                    finite = torch.isfinite(torch.stack([g.detach().float().norm() for g in grads]).sum()) if grads else True
+                if not finite:
+                    optimizer.zero_grad(set_to_none=True)
+                    if should_print:
+                        print(f'\nWarning: non-finite gradients at step {i}, skip the optimizer step')
+                    continue
+
+            previous_scale = scaler.get_scale()
+            if not math.isfinite(previous_scale) or previous_scale <= 0:
+                optimizer.zero_grad(set_to_none=True)
+                raise RuntimeError('AMP gradient scale is non-finite or zero; training cannot continue')
             scaler.step(optimizer)
             scaler.update()
+            current_scale = scaler.get_scale()
+            if not math.isfinite(current_scale) or current_scale <= 0:
+                optimizer.zero_grad(set_to_none=True)
+                raise RuntimeError('AMP gradient scale is non-finite or zero; training cannot continue')
+            step_succeeded = current_scale >= previous_scale
 
-            if ema_model is not None:
+            if step_succeeded and ema_model is not None:
                 if ddp:
-                    ema_model.update_parameters(model.module)
+                    update_ema(ema_model, model.module)
                 else:
-                    ema_model.update_parameters(model)
+                    update_ema(ema_model, model)
 
-            if scheduler.name in ['linear_scheduler']:
+            if step_succeeded and scheduler.name in ['linear_scheduler', 'cosine_scheduler']:
                 scheduler.step()
             optimizer.zero_grad(set_to_none=True)
         if ddp:
@@ -206,6 +262,7 @@ def compute_epoch_metrics(model: torch.nn.Module, args: argparse.Namespace, conf
 
     metric_avg = metrics_avg[args.metric_for_scheduler]
     if metric_avg > best_metric:
+        best_metric = metric_avg
 
         if args.each_metrics_in_name:
             stem_parts = []
@@ -238,7 +295,6 @@ def compute_epoch_metrics(model: torch.nn.Module, args: argparse.Namespace, conf
                 args=args,
                 scheduler=scheduler
             )
-        best_metric = metric_avg
 
     if args.save_weights_every_epoch:
         metric_string = ''
@@ -283,14 +339,40 @@ def train_model(args: Union[argparse.Namespace, None], rank=None, world_size=Non
         None
     """
 
+    # Locate an unambiguous report destination before full argument validation,
+    # so even a malformed training option invalidates a previous successful run.
+    if args is None:
+        pre_parser = argparse.ArgumentParser(add_help=False)
+        pre_parser.add_argument('--do_max_batch', action='store_true')
+        pre_parser.add_argument('--results_path')
+        try:
+            preliminary, _ = pre_parser.parse_known_args()
+        except SystemExit:
+            preliminary = None
+        if any(value in ('-h', '--help') for value in sys.argv[1:]):
+            preliminary = None
+    elif isinstance(args, argparse.Namespace):
+        preliminary = args
+    else:
+        preliminary = argparse.Namespace(**args)
+    if (not world_size and preliminary is not None
+            and getattr(preliminary, 'do_max_batch', False)
+            and getattr(preliminary, 'results_path', None)):
+        from msst.utils.auto_batch import batch_attempt
+        with batch_attempt(preliminary.results_path) as attempt:
+            parsed = parse_args_train(args)
+            return _train_model(parsed, rank, world_size, attempt)
+    return _train_model(parse_args_train(args), rank, world_size)
+
+
+def _train_model(args, rank, world_size, batch_report_attempt=None):
     from msst.utils.dataset import prepare_data
     from msst.utils.model_utils import load_start_checkpoint
     from msst.utils.model_utils import get_lora
     from msst.utils.losses import choice_loss
     from torch.cuda.amp.grad_scaler import GradScaler
-    from msst.utils.model_utils import get_optimizer, log_model_info
+    from msst.utils.model_utils import get_optimizer, log_model_info, compile_model
 
-    args = parse_args_train(args)
     ddp = True if world_size else False
     if ddp:
         initialize_environment_ddp(rank, world_size, args.seed, args.results_path)
@@ -299,6 +381,8 @@ def train_model(args: Union[argparse.Namespace, None], rank=None, world_size=Non
     model, config = get_model_from_config(args.model_type, args.config_path)
     if 'model_type' in config.training:
         args.model_type = config.training.model_type
+    from msst.utils.settings import resolve_training_loss
+    resolve_training_loss(args)
     use_amp = getattr(config.training, 'use_amp', True)
     device_ids = args.device_ids
     if ddp:
@@ -306,10 +390,10 @@ def train_model(args: Union[argparse.Namespace, None], rank=None, world_size=Non
     else:
         batch_size = config.training.batch_size * len(device_ids)
 
-    if not dist.is_initialized() or dist.get_rank() == 0:
-        wandb_init(args, config, batch_size)
-
-    train_loader = prepare_data(config, args, batch_size)
+    if not args.do_max_batch:
+        if not dist.is_initialized() or dist.get_rank() == 0:
+            wandb_init(args, config, batch_size)
+        train_loader = prepare_data(config, args, batch_size)
 
     if args.start_check_point:
         checkpoint = torch.load(args.start_check_point, weights_only=False, map_location='cpu')
@@ -341,10 +425,32 @@ def train_model(args: Union[argparse.Namespace, None], rank=None, world_size=Non
 
     ema_model = None
     if hasattr(config.training, 'ema_momentum') and config.training.ema_momentum > 0:
-        from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
         if not dist.is_initialized() or dist.get_rank() == 0:
             print(f"Initializing EMA with decay: {config.training.ema_momentum}")
         ema_model = AveragedModel(model_module, multi_avg_fn=get_ema_multi_avg_fn(config.training.ema_momentum))
+
+    # Compiled in place, so state_dict keys don't change (checkpoints and EMA work as usual)
+    # The EMA copy is made before and is validated, so it is compiled too
+    if args.compile:
+        # DataParallel replicas reuse the compiled function bound to the original module -> wrong weights
+        if not ddp and torch.cuda.is_available() and len(device_ids) > 1:
+            print('Warning: --compile is not supported with DataParallel (several device_ids without DDP), ignore it. '
+                  'Use train_ddp.py for multi-GPU training with --compile')
+        else:
+            compile_model(model_module, inplace=True)
+            if ema_model is not None:
+                compile_model(ema_model.module, inplace=True)
+        
+    if args.do_max_batch:
+        if ddp:
+            raise ValueError('--do_max_batch requires standard single-GPU training')
+        from msst.utils.auto_batch import select_max_batch
+        resume_optimizer = checkpoint.get('optimizer_state_dict') if args.start_check_point and args.load_optimizer else None
+        select_max_batch(model, ema_model, config, args, device, device_ids, use_amp,
+                         resume_optimizer, attempt=batch_report_attempt)
+        batch_size = config.training.batch_size
+        wandb_init(args, config, batch_size)
+        train_loader = prepare_data(config, args, batch_size)
 
     if args.pre_valid:
         model_to_valid = ema_model if ema_model is not None else model
@@ -390,7 +496,8 @@ def train_model(args: Union[argparse.Namespace, None], rank=None, world_size=Non
         all_losses = {}
 
     multi_loss = choice_loss(args, config)
-    scaler = GradScaler()
+    # Loss scaling is needed only for float16; bfloat16 has the fp32 exponent range
+    scaler = GradScaler(enabled=use_amp and get_amp_dtype(config) == torch.float16)
 
     if args.set_per_process_memory_fraction:
         torch.cuda.set_per_process_memory_fraction(1.0)
@@ -438,13 +545,13 @@ def train_model(args: Union[argparse.Namespace, None], rank=None, world_size=Non
         model_to_valid = ema_model if ema_model is not None else model
 
         if should_print:
-            save_last_weights(args, model, device_ids, optimizer, epoch, all_time_all_metrics, best_metric, scheduler)
+            save_last_weights(args, model, device_ids, optimizer, epoch, all_time_all_metrics, all_losses, best_metric, scheduler)
         if ddp:
-            metrics_avg, all_metrics = valid_multi_gpu(model, args, config, args.device_ids, verbose=False)
+            metrics_avg, all_metrics = valid_multi_gpu(model_to_valid, args, config, args.device_ids, verbose=False)
             if rank == 0:
                 all_time_all_metrics[f"epoch_{epoch}"] = all_metrics
                 best_metric = compute_epoch_metrics(
-                    model=model,
+                    model=model_to_valid,
                     args=args,
                     config=config,
                     device=device,
@@ -459,9 +566,15 @@ def train_model(args: Union[argparse.Namespace, None], rank=None, world_size=Non
                     metrics_avg=metrics_avg,
                     all_metrics=all_metrics
                 )
+            # scheduler.step() runs only on rank 0 (inside compute_epoch_metrics): share its lr,
+            # otherwise ranks update weights with different lr and silently drift apart
+            lrs = torch.tensor([g['lr'] for g in optimizer.param_groups], dtype=torch.float64, device=device)
+            dist.broadcast(lrs, src=0)
+            for g, lr in zip(optimizer.param_groups, lrs.tolist()):
+                g['lr'] = lr
         else:
             best_metric = compute_epoch_metrics(
-                model=model,
+                model=model_to_valid,
                 args=args,
                 config=config,
                 device=device,

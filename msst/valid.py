@@ -8,7 +8,6 @@ import os
 import gc
 import glob
 import torch
-import librosa
 import numpy as np
 import soundfile as sf
 from tqdm.auto import tqdm
@@ -17,9 +16,9 @@ from typing import Tuple, Dict, List, Union, Any, Optional
 import torch.distributed as dist
 from pathlib import Path
 from msst.utils.settings import get_model_from_config, logging, write_results_in_file, parse_args_valid
-from msst.utils.audio_utils import normalize_audio, denormalize_audio, read_audio_transposed, \
+from msst.utils.audio_utils import normalize_audio, denormalize_audio, read_audio_transposed, resample_audio, \
     draw_2_mel_spectrogram
-from msst.utils.model_utils import demix, prefer_target_instrument, apply_tta, load_start_checkpoint
+from msst.utils.model_utils import demix, prefer_target_instrument, apply_tta, load_start_checkpoint, compile_model, half_model
 from msst.utils.metrics import get_metrics
 
 import warnings
@@ -282,7 +281,7 @@ def process_audio_files(
                 orig_length = mix.shape[-1]
                 if verbose and should_print:
                     print(f'Warning: sample rate is different. In config: {target_sr} in file {path}: {sr}')
-                mix = librosa.resample(mix, orig_sr=sr, target_sr=target_sr, res_type='kaiser_best')
+                mix = resample_audio(mix, sr, target_sr)
 
         if verbose and should_print:
             print(f'Song: {os.path.abspath(folder)} Shape: {mix.shape}')
@@ -320,8 +319,8 @@ def process_audio_files(
             if 'audio' in config and 'sample_rate' in config.audio:
                 target_sr = config.audio['sample_rate']
                 if sr != target_sr:
-                    estimates = librosa.resample(estimates, orig_sr=target_sr, target_sr=sr, res_type='kaiser_best')
-                    estimates = librosa.util.fix_length(estimates, size=orig_length)
+                    estimates = resample_audio(estimates, target_sr, sr)[..., :orig_length]
+                    estimates = np.pad(estimates, ((0, 0), (0, orig_length - estimates.shape[-1])))
 
             # denormalize if needed
             if norm_params is not None and 'inference' in config and config.inference.get('normalize', False):
@@ -351,7 +350,8 @@ def process_audio_files(
                 estimates,
                 mix_orig,
                 device=device,
-                k=k
+                k=k,
+                sample_rate=sr,
             )
 
             # --- update metrics + progress ---
@@ -759,45 +759,26 @@ def valid_multi_gpu(
         if pad_needed and num_tracks > 0:
             all_mixtures_path += all_mixtures_path[:pad_needed]
         padded_num_tracks = len(all_mixtures_path)
-        target_len = padded_num_tracks // world_size
         start, end = block_bounds(padded_num_tracks, world_size, rank)
         per_rank_data = all_mixtures_path[start:end]
 
-        local_metrics = {
-            metric: {instr: [] for instr in config.training.instruments}
-            for metric in args.metrics
-        }
-
         with torch.no_grad():
-            single_metrics = process_audio_files(
+            local_metrics = process_audio_files(
                 per_rank_data, model, args, config, device, verbose=verbose
             )
-            for instr in config.training.instruments:
-                for metric_name in args.metrics:
-                    local_metrics[metric_name][instr] = single_metrics[metric_name][instr]
 
+        gathered = [None] * world_size
+        dist.all_gather_object(gathered, local_metrics)
+
+        # Values are keyed by track path: padding duplicates collapse and
+        # tracks without a stem have no entry for it.
         all_metrics: Dict[str, Dict[str, List[float]]] = {m: {} for m in args.metrics}
         for metric in args.metrics:
             for instr in config.training.instruments:
-                all_metrics[metric][instr] = []
-                per_instr = local_metrics[metric][instr]
-                if isinstance(per_instr, dict):
-                    local_data = list(per_instr.values())
-                else:
-                    local_data = list(per_instr)
-
-                if len(local_data) == 0:
-                    local_tensor = torch.zeros(target_len, dtype=torch.float32, device=device)
-                else:
-                    if len(local_data) < target_len:
-                        local_data = local_data + [0.0] * (target_len - len(local_data))
-                    local_tensor = torch.tensor(local_data, dtype=torch.float32, device=device)
-
-                gathered_list = [torch.zeros_like(local_tensor) for _ in range(world_size)]
-                dist.all_gather(gathered_list, local_tensor)
-
-                cat_vals = torch.cat(gathered_list).tolist()[:num_tracks]
-                all_metrics[metric][instr] = cat_vals
+                merged_by_path: Dict[str, float] = {}
+                for rank_metrics in gathered:
+                    merged_by_path.update(rank_metrics[metric][instr])
+                all_metrics[metric][instr] = list(merged_by_path.values())
 
         if dist.get_rank() == 0:
             instruments = prefer_target_instrument(config)
@@ -844,12 +825,18 @@ def check_validation(dict_args):
         args.model_type = config.training.model_type
     if args.start_check_point:
         checkpoint = torch.load(args.start_check_point, weights_only=False, map_location='cpu')
-        load_start_checkpoint(args, model, checkpoint, type_='valid')
+        load_start_checkpoint(args, model, checkpoint, type_='valid', config=config)
     if args.lora_checkpoint_peft:
         from peft import PeftModel
         model = PeftModel.from_pretrained(model, args.lora_checkpoint_peft)
         model = model.merge_and_unload()
     print(f"Instruments: {config.training.instruments}")
+
+    if getattr(args, 'half', False):
+        if torch.cuda.is_available():
+            model = half_model(model, config)
+        else:
+            print('Warning: --half is supported only for CUDA, ignore it')
 
     device_ids = args.device_ids
     if torch.cuda.is_available():
@@ -859,8 +846,12 @@ def check_validation(dict_args):
         print('CUDA is not available. Run validation on CPU. It will be very slow...')
 
     if torch.cuda.is_available() and len(device_ids) > 1:
+        if getattr(args, 'compile', False):
+            print('Warning: --compile is supported only for single GPU validation, ignore it')
         metrics = valid_multi_gpu(model, args, config, device_ids, verbose=False)
     else:
+        if getattr(args, 'compile', False):
+            model = compile_model(model.eval().to(device))
         metrics = valid(model, args, config, device, verbose=True)
 
     del model

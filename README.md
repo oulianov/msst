@@ -14,6 +14,7 @@ Available models for training:
 * TorchSeg based on [TorchSeg module](https://github.com/qubvel/segmentation_models.pytorch). Key: `torchseg`.
 * Band Split RoFormer [[Paper](https://arxiv.org/abs/2309.02612), [Repository](https://github.com/lucidrains/BS-RoFormer)] . Key: `bs_roformer`.
 * Mel-Band RoFormer [[Paper](https://arxiv.org/abs/2310.01809), [Repository](https://github.com/lucidrains/BS-RoFormer)]. Key: `mel_band_roformer`.
+* Bandsplit/Mel Roformer official [[Paper](https://arxiv.org/abs/2309.02612), [Paper](https://arxiv.org/abs/2310.01809), [Repository](https://github.com/asriverwang/BS-RoFormer)] Key: `mel_roformer_official`, `bs_roformer_official`.
 * Swin Upernet [[Paper](https://arxiv.org/abs/2103.14030)] Key: `swin_upernet`.
 * BandIt Plus [[Paper](https://arxiv.org/abs/2309.02539), [Repository](https://github.com/karnwatcharasupat/bandit)] Key: `bandit`.
 * SCNet [[Paper](https://arxiv.org/abs/2401.13276), [Official Repository](https://github.com/starrytong/SCNet), [Unofficial Repository](https://github.com/amanteur/SCNet-PyTorch)] Key: `scnet`.
@@ -21,15 +22,27 @@ Available models for training:
 * Apollo [[Paper](https://arxiv.org/html/2409.08514v1), [Repository](https://github.com/JusperLee/Apollo)] Key: `apollo`.
 * BSMamba2 [[Paper](https://arxiv.org/abs/2508.14556), [Repository](https://github.com/EuiYeonKim/BSMamba2)] Key: `bs_mamba2`.
 * Conformer [[Paper](https://arxiv.org/abs/2005.08100), [Repository](https://github.com/lucidrains/conformer)] Key: `conformer`.
+* DTTNet [[Paper](https://arxiv.org/abs/2309.08684), [Repository](https://github.com/junyuchen-cjy/DTTNet-Pytorch)] Key: `dttnet`.
 * BS Conformer Key: `bs_conformer`
 * SCNet Tran Key: `scnet_tran`.
 * SCNet Masked Key: `scnet_masked`.
+* SC-Former Key: `sc_former` (old key `scnet_roformer` still works).
+* SubRoformer [[Paper](https://arxiv.org/abs/2611.08130), [Repository](https://github.com/ArchiMickey/SubRoformer), [Official weights](https://huggingface.co/archimickey/SubRoformer/tree/main)] Key: `sub_roformer`.
+* DBS - Dynamic-Band-Splitting  [[Paper](https://arxiv.org/pdf/2610.14993), [Repository](https://github.com/JusperLee/Dynamic-Band-Splitting)] Key: `dbs_bsrnn`, `dbs_mel_roformer`, `dbs_bs_roformer`.
+* VitMel_RoFormer [[Repository](https://github.com/qiuqiangkong/music_source_separation)] Key: `vit_mel_roformer`.
+* DeFormer, 12 stems [[Paper](https://arxiv.org/abs/2612.27220), [Repository](https://github.com/facebookresearch/DeFormer), [Weights](https://huggingface.co/facebook/DeFormer), [Docs](docs/deformer.md)] Key: `deformer`. **Non-commercial:** its code in `models/deformer` and the weights are CC-BY-NC 4.0.
+* Stem Fission (unofficial re-implementation) [[Paper](https://arxiv.org/abs/2612.27694), [PupuM2D encoder weights](https://huggingface.co/spellbrush/PupuM2D), [Docs](docs/stem_fission.md)] Key: `stem_fission`.
+* SC-Former Fission (SC-Former with Stem Fission-style PupuM2D conditioning, not from the paper) [[Docs](docs/sc_former_fission.md)] Key: `sc_former_fission`.
+* DR-RoFormer (Dual-Rate RoFormer, vocals) [[Paper](https://doi.org/10.5281/zenodo.24891525), [Repository](https://github.com/orenegaillard/DR-RoFormer), [Docs](docs/dr_roformer.md)] Key: `dr_roformer`.
+
 
 1. **Note 1**: For `segm_models` there are many different encoders is possible. [Look here](https://github.com/qubvel/segmentation_models.pytorch#encoders-).
 2. **Note 2**: Thanks to [@lucidrains](https://github.com/lucidrains) for recreating the RoFormer models based on papers.
 3. **Note 3**: For `torchseg` gives access to more than 800 encoders from `timm` module. It's similar to `segm_models`.
 
 ## How to: Train
+
+The source repository requires PyTorch 2.6 or newer. Use a matching torchaudio build and a CUDA-enabled PyTorch build for GPU training.
 
 To train model you need to:
 
@@ -110,17 +123,45 @@ Look here: [Augmentations](docs/augmentations.md)
 
 Look here: [GUI documentation](docs/gui.md) or see tutorial on [Youtube](https://youtu.be/M8JKFeN7HfU)
 
+## Package installation
+
+```bash
+pip install msst
+```
+- [Getting started](docs/getting_started.md) — getting started with MSST package
+- [Python API](docs/python_api.md) — signatures, parameters, return values, and errors.
+- [Command-line interface](docs/cli.md) — command syntax and shell examples.
+- [Compatibility](docs/compatibility.md) — model extras, devices, and audio formats.
+- [Experiments](docs/experiments.md) — portable organization and tracking.
+
 ## Citation
 
-* [arxiv paper](https://arxiv.org/abs/2305.07489)
+* [MSST paper](https://arxiv.org/abs/2607.23395)
+* [Benchmarks paper](https://reference-global.com/download/article/10.5334/tismir.366.pdf)
 
 ```text
-@misc{solovyev2023benchmarks,
-      title={Benchmarks and leaderboards for sound demixing tasks}, 
-      author={Roman Solovyev and Alexander Stempkovskiy and Tatiana Habruseva},
-      year={2023},
-      eprint={2305.07489},
-      archivePrefix={arXiv},
-      primaryClass={cs.SD}
+@misc{solovyev2026musicsourceseparationtrainingmsstunifiedframework,
+  title={Music-Source-Separation-Training (MSST): A Unified Framework for Training and Evaluating Music Demixing Models}, 
+  author={Roman Solovyev and Ilya Kiselev and Alexander Stempkovskiy and Tatiana Gabruseva},
+  year={2026},
+  eprint={2607.23395},
+  archivePrefix={arXiv},
+  primaryClass={cs.SD},
+  url={https://arxiv.org/abs/2607.23395}, 
+}
+
+@article{solovyev2026evaluation,
+  title={Evaluation Platform and Benchmarks for Music Source Separation},
+  author={Solovyev, Roman and Habruseva, Tatiana and Bonnot, Jeremy and Stempkovskiy, Alexander and van Wijnen, Ferdinand},
+  journal={Transactions of the International Society for Music Information Retrieval},
+  volume={9},
+  number={1},
+  pages={625--639},
+  year={2026},
+  publisher={Ubiquity Press}
 }
 ```
+
+## Automatic batch calibration
+
+Use `--do_max_batch` for opt-in single-GPU calibration before training. See [usage, limits and Slurm checks](docs/auto_batch.md).

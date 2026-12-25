@@ -5,7 +5,7 @@ from torch import nn
 import torch.nn.functional as F
 from conformer import Conformer
 from torch.nn import Module, ModuleList
-from librosa import filters
+from msst.utils.mel import mel_filters
 from beartype.typing import Tuple, Optional, List, Callable
 from beartype import beartype
 from einops import rearrange, pack, unpack, reduce, repeat
@@ -212,7 +212,7 @@ class MelBandConformer(nn.Module):
         ).shape[1]
 
         # build mel filter bank to define band grouping
-        mel_filter_bank_numpy = filters.mel(sr=sample_rate, n_fft=stft_n_fft, n_mels=num_bands)
+        mel_filter_bank_numpy = mel_filters(sr=sample_rate, n_fft=stft_n_fft, n_mels=num_bands)
         mel_filter_bank = torch.from_numpy(mel_filter_bank_numpy)
         # ensure coverage at the boundaries
         mel_filter_bank[0][0] = 1.0

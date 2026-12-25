@@ -14,6 +14,51 @@ from torch import nn
 import soundfile as sf
 
 
+INTERNAL_LOSS_MODELS = (
+        'mel_band_roformer',
+        'bs_roformer',
+        'bs_mamba2',
+        'mel_band_conformer',
+        'bs_conformer',
+        'sub_roformer',
+        'dbs_bsrnn',
+        'dbs_bs_roformer',
+        'dbs_mel_roformer',
+        'sc_former',
+        'scnet_roformer',  # deprecated alias of sc_former
+        'stem_fission',
+        'sc_former_fission',
+        'dr_roformer',)
+
+
+def get_amp_dtype(config) -> torch.dtype:
+    """
+    Autocast dtype from `training.amp_dtype` ('float16' by default, or 'bfloat16').
+    bfloat16 has the fp32 exponent range, so it needs no GradScaler: with float16 some models
+    (e.g. sc_former) hit inf gradients, the scaler keeps halving its scale and the gradients
+    underflow to zero, so training silently stops.
+    """
+    name = str(getattr(config.training, 'amp_dtype', 'float16')).lower()
+    dtypes = {'float16': torch.float16, 'fp16': torch.float16, 'half': torch.float16,
+              'bfloat16': torch.bfloat16, 'bf16': torch.bfloat16}
+    if name not in dtypes:
+        raise ValueError(f"training.amp_dtype must be float16 or bfloat16, got '{name}'")
+    return dtypes[name]
+
+
+def resolve_training_loss(args):
+    """Resolve the loss after the effective model type is known."""
+    if (not hasattr(args, '_requested_loss')
+            or (hasattr(args, '_resolved_loss') and args.loss != args._resolved_loss)):
+        args._requested_loss = list(args.loss)
+    if args.model_type in INTERNAL_LOSS_MODELS and not args.use_standard_loss:
+        args.loss = [f'{args.model_type}_loss']
+    else:
+        args.loss = list(args._requested_loss)
+    args._resolved_loss = list(args.loss)
+    return args
+
+
 def parse_args_train(dict_args: Union[argparse.Namespace, Dict, None]) -> argparse.Namespace:
     """
     Parse command-line arguments for training configuration.
@@ -59,11 +104,11 @@ def parse_args_train(dict_args: Union[argparse.Namespace, Dict, None]) -> argpar
     parser.add_argument("--pin_memory", action='store_true', help="dataloader pin_memory")
     parser.add_argument("--seed", type=int, default=0, help="random seed")
     parser.add_argument("--device_ids", nargs='+', type=int, default=[0], help='list of gpu ids')
-    parser.add_argument("--loss", type=str, nargs='+', choices=['masked_loss', 'mse_loss', 'l1_loss',
-                                                                'multistft_loss', 'spec_masked_loss', 'spec_rmse_loss',
-                                                                'log_wmse_loss', 'l1_snr_loss', 'l1_snr_db_loss',
-                                                                'stft_l1_snr_db_loss', 'multi_l1_snr_db_loss'],
-                        default=['masked_loss'], help="List of loss functions to use")
+    parser.add_argument("--loss", type=str, nargs='+', choices=[
+        'masked_loss', 'mse_loss', 'l1_loss', 'multistft_loss', 'spec_masked_loss', 'spec_rmse_loss',
+        'log_wmse_loss', 'l1_snr_loss', 'l1_snr_db_loss', 'stft_l1_snr_db_loss', 'multi_l1_snr_db_loss',
+        'fullness_penalty_loss', 'bleedless_penalty_loss'
+    ], default=['masked_loss'], help="List of loss functions to use")
     parser.add_argument("--masked_loss_coef", type=float, default=1., help="Coef for loss")
     parser.add_argument("--mse_loss_coef", type=float, default=1., help="Coef for loss")
     parser.add_argument("--l1_loss_coef", type=float, default=1., help="Coef for loss")
@@ -75,15 +120,26 @@ def parse_args_train(dict_args: Union[argparse.Namespace, Dict, None]) -> argpar
     parser.add_argument("--l1_snr_db_loss_coef", type=float, default=1., help="Coef for L1-SNR-DB loss")
     parser.add_argument("--stft_l1_snr_db_loss_coef", type=float, default=1., help="Coef for STFT-L1-SNR-DB loss")
     parser.add_argument("--multi_l1_snr_db_loss_coef", type=float, default=1., help="Coef for Multi-L1-SNR-DB loss")
+    parser.add_argument("--fullness_penalty_loss_coef", type=float, default=0.00002,
+                        help="Coef for the fullness penalty loss. This loss should be used in combination with a primary loss function.")
+    parser.add_argument("--bleedless_penalty_loss_coef", type=float, default=0.00002,
+                        help="Coef for the bleedless penalty loss. This loss should be used in combination with a primary loss function.")
     parser.add_argument("--wandb_key", type=str, default='', help='wandb API Key')
     parser.add_argument("--wandb_offline", action='store_true', help='local wandb')
+    parser.add_argument("--do_max_batch", action='store_true', help="Probe batch size before standard single-GPU training")
+    parser.add_argument("--max_batch_limit", type=int, default=64, help="Maximum batch size to try")
+    parser.add_argument("--max_batch_memory_fraction", type=float, default=0.90, help="Maximum estimated peak fraction of GPU memory")
+    parser.add_argument("--max_batch_probe_steps", type=int, default=3, help="Minimum real training steps per candidate")
+    parser.add_argument("--max_batch_chunk_reduction", type=float, default=0.0, help="Optional maximum fractional chunk reduction (0 to 0.10)")
     parser.add_argument("--pre_valid", action='store_true', help='Run validation before training')
     parser.add_argument("--metrics", nargs='+', type=str, default=["sdr"],
                         choices=['k_sdr', 'sdr', 'l1_freq', 'si_sdr', 'log_wmse', 'aura_stft', 'aura_mrstft', 'bleedless',
-                                 'fullness', 'l1_snr'], help='List of metrics to use.')
+                                 'fullness', 'l1_snr', 'bleedless_mr', 'fullness_mr'],
+                        help='List of metrics to use.')
     parser.add_argument("--metric_for_scheduler", default="sdr",
                         choices=['k_sdr','sdr', 'l1_freq', 'si_sdr', 'log_wmse', 'aura_stft', 'aura_mrstft', 'bleedless',
-                                 'fullness', 'l1_snr'], help='Metric which will be used for scheduler.')
+                                 'fullness', 'l1_snr', 'bleedless_mr', 'fullness_mr'],
+                        help='Metric which will be used for scheduler.')
     parser.add_argument("--train_lora_peft", action='store_true', help="Training with LoRA from peft")
     parser.add_argument("--train_lora_loralib", action='store_true', help="Training with LoRA from loralib")
     parser.add_argument("--lora_checkpoint_peft", type=str, default='', help="Initial checkpoint to LoRA weights")
@@ -105,11 +161,14 @@ def parse_args_train(dict_args: Union[argparse.Namespace, Dict, None]) -> argpar
     parser.add_argument("--freeze_layers", nargs="+", type=str,
                         help="List of layers to freeze. Use prefixes e.g. layer1 - will freeze all layers whose names "
                              "starts with layer1. You can set mulitple parameters.")
+    parser.add_argument("--compile", action='store_true',
+                        help="Use torch.compile for training (single GPU or DDP, not DataParallel). "
+                             "First run compiles for a few minutes, then graphs are taken from the on-disk cache")
 
     if dict_args is not None:
         args = parser.parse_args([])
         args_dict = vars(args)
-        args_dict.update(dict_args)
+        args_dict.update(vars(dict_args) if isinstance(dict_args, argparse.Namespace) else dict_args)
         args = argparse.Namespace(**args_dict)
     else:
         args = parser.parse_args()
@@ -117,11 +176,7 @@ def parse_args_train(dict_args: Union[argparse.Namespace, Dict, None]) -> argpar
     if args.metric_for_scheduler not in args.metrics:
         args.metrics += [args.metric_for_scheduler]
 
-    get_internal_loss = (args.model_type in ('mel_band_conformer',) or 'roformer' in args.model_type
-                         ) and not args.use_standard_loss
-    if get_internal_loss:
-        args.loss = [f'{args.model_type}_loss']
-    return args
+    return resolve_training_loss(args)
 
 
 def parse_args_valid(dict_args: Union[Dict, None]) -> argparse.Namespace:
@@ -145,6 +200,10 @@ def parse_args_valid(dict_args: Union[Dict, None]) -> argparse.Namespace:
     parser.add_argument("--model_type", type=str, default='mdx23c',
                         help="One of mdx23c, mdxnet_onnx, htdemucs, segm_models, mel_band_roformer,"
                              " bs_roformer, swin_upernet, bandit")
+    parser.add_argument("--compile", action='store_true',
+                        help="Use torch.compile for faster inference (single GPU only, first batch compiles 1-4 min)")
+    parser.add_argument("--half", action='store_true',
+                        help="Run the network of roformer models in pure fp16 instead of autocast (CUDA only, same quality)")
     parser.add_argument("--config_path", type=str, help="Path to config file")
     parser.add_argument("--start_check_point", type=str, default='', help="Initial checkpoint"
                                                                           " to valid weights")
@@ -161,8 +220,9 @@ def parse_args_valid(dict_args: Union[Dict, None]) -> argparse.Namespace:
                         help="Flag adds test time augmentation during inference (polarity and channel inverse)."
                              "While this triples the runtime, it reduces noise and slightly improves prediction quality.")
     parser.add_argument("--metrics", nargs='+', type=str, default=["sdr"],
-                        choices=['k_sdr', 'sdr', 'l1_freq', 'si_sdr', 'neg_log_wmse', 'aura_stft', 'aura_mrstft', 'bleedless',
-                                 'fullness', 'l1_snr'], help='List of metrics to use.')
+                        choices=['k_sdr', 'sdr', 'l1_freq', 'si_sdr', 'log_wmse', 'aura_stft', 'aura_mrstft', 'bleedless',
+                                 'fullness', 'l1_snr', 'bleedless_mr', 'fullness_mr'],
+                        help='List of metrics to use.')
     parser.add_argument("--lora_checkpoint_peft", type=str, default='', help="Initial checkpoint to LoRA weights")
     parser.add_argument("--lora_checkpoint_loralib", type=str, default='', help="Initial checkpoint to LoRA weights")
 
@@ -199,6 +259,10 @@ def parse_args_inference(dict_args: Union[Dict, None]) -> argparse.Namespace:
     parser.add_argument("--model_type", type=str, default='mdx23c',
                         help="One of bandit, bandit_v2, bs_roformer, htdemucs, mdx23c, mdxnet_onnx, mel_band_roformer,"
                              " scnet, scnet_unofficial, segm_models, swin_upernet, torchseg")
+    parser.add_argument("--compile", action='store_true',
+                        help="Use torch.compile for faster inference (single GPU only, first batch compiles 1-4 min)")
+    parser.add_argument("--half", action='store_true',
+                        help="Run the network of roformer models in pure fp16 instead of autocast (CUDA only, same quality)")
     parser.add_argument("--config_path", type=str, help="path to config file")
     parser.add_argument("--start_check_point", type=str, default='', help="Initial checkpoint to valid weights")
     parser.add_argument("--input_folder", type=str, help="folder with mixtures to process")
@@ -209,6 +273,9 @@ def parse_args_inference(dict_args: Union[Dict, None]) -> argparse.Namespace:
     parser.add_argument("--device_ids", nargs='+', type=int, default=0, help='list of gpu ids')
     parser.add_argument("--extract_instrumental", action='store_true',
                         help="invert vocals to get instrumental if provided")
+    parser.add_argument("--instruments", nargs='+', type=str, default=None,
+                        help="Only save these instruments, e.g. --instruments vocals drums. Default: all instruments."
+                             " Use 'instrumental' together with --extract_instrumental")
     parser.add_argument("--disable_detailed_pbar", action='store_true', help="disable detailed progress bar")
     parser.add_argument("--force_cpu", action='store_true', help="Force the use of CPU even if CUDA is available")
     parser.add_argument("--flac_file", action='store_true', help="Output flac file instead of wav")
@@ -336,12 +403,28 @@ def get_model_from_config(
     elif model_type == 'mel_band_conformer':
         from msst.models.bs_roformer import MelBandConformer
         model = MelBandConformer(**dict(config.model))
+    elif model_type == 'stem_fission':
+        from msst.models.stem_fission import StemFission
+        model = StemFission(**dict(config.model))
+    elif model_type == 'sc_former_fission':
+        from msst.models.sc_former_fission import SCFormerFission
+        model = SCFormerFission(**dict(config.model))
+    elif model_type == 'dr_roformer':
+        from msst.models.dr_roformer import DRRoFormer
+        model = DRRoFormer(**dict(config.model))
+    elif model_type == 'deformer':
+        # third-party code under CC-BY-NC 4.0, see msst/models/deformer/NOTICE.md
+        from msst.models.deformer.lowmem import build_deformer
+        model = build_deformer(dict(config.model))
     elif model_type == 'mel_band_roformer_experimental':
         from msst.models.bs_roformer.mel_band_roformer_experimental import MelBandRoformer
         model = MelBandRoformer(**dict(config.model))
     elif model_type == 'bs_roformer':
         from msst.models.bs_roformer import BSRoformer
         model = BSRoformer(**dict(config.model))
+    elif model_type == 'sub_roformer':
+        from msst.models.sub_roformer import SBRoformer
+        model = SBRoformer(**dict(config.model))
     elif model_type == 'bs_conformer':
         from msst.models.bs_roformer import BSConformer
         model = BSConformer(**dict(config.model))
@@ -369,18 +452,21 @@ def get_model_from_config(
     elif model_type == 'scnet':
         from msst.models.scnet import SCNet
         model = SCNet(**config.model)
+    elif model_type in ('sc_former', 'scnet_roformer'):  # 'scnet_roformer' is the same model's former name
+        from msst.models.sc_former import SCFormer
+        model = SCFormer(**dict(config.model))
     elif model_type == 'scnet_tran':
         from msst.models.scnet.scnet_tran import SCNet_Tran
         model = SCNet_Tran(**config.model)
-    elif model_type == 'scnet_roformer':
-        from msst.models.scnet.scnet_roformer import SCNetRoformer
-        model = SCNetRoformer(**config.model)
     elif model_type == 'apollo':
         from msst.models.look2hear.models import BaseModel
         model = BaseModel.apollo(**config.model)
     elif model_type == 'experimental_mdx23c_stht':
         from msst.models.mdx23c_tfc_tdf_v3_with_STHT import TFC_TDF_net
         model = TFC_TDF_net(config)
+    elif model_type == 'dttnet':
+        from msst.models.DTTNet import DPTDFNet
+        model = DPTDFNet(config)
     elif model_type == 'scnet_masked':
         from msst.models.scnet.scnet_masked import SCNet
         model = SCNet(**config.model)
@@ -399,6 +485,24 @@ def get_model_from_config(
     elif model_type == 'moises_light':
         from moises_light import MoisesLight
         model = MoisesLight(**dict(config.model))
+    elif model_type == 'dbs_bsrnn':
+        from msst.models.dynamic_band_splitting import DBSBSRNN
+        model = DBSBSRNN(**dict(config.model))
+    elif model_type == 'dbs_bs_roformer':
+        from msst.models.dynamic_band_splitting import DBSBSRoformer
+        model = DBSBSRoformer(**dict(config.model))
+    elif model_type == 'dbs_mel_roformer':
+        from msst.models.dynamic_band_splitting import DBSMelRoformer
+        model = DBSMelRoformer(**dict(config.model))
+    elif model_type == 'mel_roformer_official':
+        from msst.models.BSRoFormer_official import MelRoFormer
+        model = MelRoFormer(**dict(config.model))
+    elif model_type == 'bs_roformer_official':
+        from msst.models.BSRoFormer_official import BSRoFormer
+        model = BSRoFormer(**dict(config.model))
+    elif model_type == 'vit_mel_roformer':
+        from msst.models.VitMelRoFormer import VitMelRoformer
+        model = VitMelRoformer(**dict(config.model))
     else:
         raise ValueError(f"Unknown model type: {model_type}")
 
@@ -410,18 +514,41 @@ def get_scheduler(config, optimizer):
     if scheduler_name == 'linear_scheduler':
         from transformers import get_linear_schedule_with_warmup
         num_training_steps = config.training.num_epochs * config.training.num_steps
-        num_warmup_steps = config.training.num_warmup_steps
+        num_warmup_steps = config.training.get('num_warmup_steps', 0)
         scheduler = get_linear_schedule_with_warmup(
             optimizer,
             num_warmup_steps=num_warmup_steps,
             num_training_steps=num_training_steps
         )
+    elif scheduler_name == 'cosine_scheduler':
+        num_training_steps = config.training.num_epochs * config.training.num_steps
+        num_warmup_steps = config.training.get('num_warmup_steps', 0)
+        # restart_cycle_epochs > 0 enables cosine warm restarts with that period
+        # (in epochs); the initial warmup applies only to the first cycle.
+        cycle_epochs = config.training.get('restart_cycle_epochs', 0)
+        if cycle_epochs and cycle_epochs > 0:
+            from transformers import get_cosine_with_hard_restarts_schedule_with_warmup
+            cycle_steps = cycle_epochs * config.training.num_steps
+            num_cycles = max(1, round((num_training_steps - num_warmup_steps) / cycle_steps))
+            scheduler = get_cosine_with_hard_restarts_schedule_with_warmup(
+                optimizer,
+                num_warmup_steps=num_warmup_steps,
+                num_training_steps=num_training_steps,
+                num_cycles=num_cycles
+            )
+        else:
+            from transformers import get_cosine_schedule_with_warmup
+            scheduler = get_cosine_schedule_with_warmup(
+                optimizer,
+                num_warmup_steps=num_warmup_steps,
+                num_training_steps=num_training_steps
+            )
     elif scheduler_name == 'ReduceLROnPlateau':
         from torch.optim.lr_scheduler import ReduceLROnPlateau
-        scheduler = ReduceLROnPlateau(optimizer, 'max', patience=config.training.patience,
-                                      factor=config.training.reduce_factor)
+        scheduler = ReduceLROnPlateau(optimizer, 'max', patience=config.training.get('patience', 10),
+                                      factor=config.training.get('reduce_factor', 0.5))
     else:
-        available_schedulers = ['linear_scheduler', 'ReduceLROnPlateau']
+        available_schedulers = ['linear_scheduler', 'cosine_scheduler', 'ReduceLROnPlateau']
         raise ValueError(
             f"Unknown scheduler '{scheduler_name}'. "
             f"Available options: {available_schedulers}. "
@@ -545,8 +672,9 @@ def initialize_environment_ddp(rank: int, world_size: int, seed: int = 0, resuls
     Returns:
         None
     """
-    seed = (seed + int(time.time())) % 55535 + 10000
-    setup_ddp(rank, world_size, seed)
+    # Time-based so restarts see other random chunks; the rank offset gives each GPU its own data
+    seed = (seed + int(time.time())) % 55535 + 10000 + rank * 100003
+    setup_ddp(rank, world_size)
     manual_seed(seed)
 
     try:
@@ -623,7 +751,7 @@ def find_free_port():
         return s.getsockname()[1]
 
 
-def setup_ddp(rank: int, world_size: int, seed: int) -> None:
+def setup_ddp(rank: int, world_size: int) -> None:
     """
     Initialize a Distributed Data Parallel (DDP) process group.
 
@@ -632,16 +760,17 @@ def setup_ddp(rank: int, world_size: int, seed: int) -> None:
     and falls back to the Gloo backend if NCCL is unavailable. Also sets the
     current CUDA device to match the process rank.
 
+    MASTER_PORT must already be set by the parent process before spawning,
+    so that all ranks use the same port.
+
     Args:
         rank (int): Rank of the current process in the DDP group.
         world_size (int): Total number of processes participating in DDP.
-        seed:
     Returns:
         None
     """
 
     os.environ['MASTER_ADDR'] = 'localhost'
-    os.environ['MASTER_PORT'] = str(seed)
     os.environ["USE_LIBUV"] = "0"
     try:
         dist.init_process_group("nccl", rank=rank, world_size=world_size)
@@ -663,4 +792,5 @@ def cleanup_ddp() -> None:
     Returns:
         None
     """
-    dist.destroy_process_group()
+    if dist.is_initialized():
+        dist.destroy_process_group()

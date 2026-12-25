@@ -7,7 +7,7 @@ from beartype.typing import Callable, List, Optional, Tuple
 from einops import pack, rearrange, reduce, repeat, unpack
 from einops.layers.torch import Rearrange
 from hyper_connections import get_init_and_expand_reduce_stream_functions
-from librosa import filters
+from msst.utils.mel import mel_filters
 from rotary_embedding_torch import RotaryEmbedding
 from torch import Tensor, einsum, nn
 from torch.nn import Module, ModuleList
@@ -367,7 +367,7 @@ class MelBandRoformer(Module):
         ff_dropout=0.1,
         flash_attn=True,
         dim_freqs_in=1025,
-        sample_rate=44100,  # needed for mel filter bank from librosa
+        sample_rate=44100,  # needed for mel filter bank
         stft_n_fft=2048,
         stft_hop_length=512,
         # 10ms at 44100Hz, from sections 4.1, 4.4 in the paper - @faroit recommends // 2 or // 4 for better reconstruction
@@ -475,9 +475,9 @@ class MelBandRoformer(Module):
         ).shape[1]
 
         # create mel filter bank
-        # with librosa.filters.mel as in section 2 of paper
+        # as in section 2 of paper
 
-        mel_filter_bank_numpy = filters.mel(
+        mel_filter_bank_numpy = mel_filters(
             sr=sample_rate, n_fft=stft_n_fft, n_mels=num_bands
         )
 

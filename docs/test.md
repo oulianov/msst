@@ -85,7 +85,7 @@ The script accepts the following arguments:
     
 *   `--pre_valid`: Run validation before training.
     
-*   `--metric_for_scheduler`: Metric to be used for the learning rate scheduler. Choices are `sdr`, `l1_freq`, `si_sdr`, `neg_log_wmse`, `aura_stft`, `aura_mrstft`, `bleedless`, or `fullness`. Default is `sdr`.
+*   `--metric_for_scheduler`: Metric to be used for the learning rate scheduler. Choices are `sdr`, `l1_freq`, `si_sdr`, `log_wmse`, `aura_stft`, `aura_mrstft`, `bleedless`, or `fullness`. Default is `sdr`.
     
 *   `--train_lora`: Enable training with LoRA.
     
@@ -96,6 +96,8 @@ The script accepts the following arguments:
 *   `--use_tta`: Enable test-time augmentation during inference. This triples runtime but improves prediction quality.
     
 *   `--extract_instrumental`: Invert vocals to obtain instrumental output if available.
+    
+*   `--instruments`: Save only these stems, e.g. `--instruments vocals drums`. Default is all stems.
     
 *   `--disable_detailed_pbar`: Disable the detailed progress bar.
     

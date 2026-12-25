@@ -2,7 +2,6 @@
 __author__ = 'Roman Solovyev (ZFTurbo): https://github.com/ZFTurbo/'
 
 import time
-import librosa
 import sys
 import os
 import glob
@@ -16,14 +15,33 @@ import torch.nn as nn
 current_dir = os.path.dirname(os.path.abspath(__file__))
 sys.path.append(current_dir)
 
-from msst.utils.audio_utils import normalize_audio, denormalize_audio, draw_spectrogram
+from msst.utils.audio_utils import load_audio, normalize_audio, denormalize_audio, draw_spectrogram
 from msst.utils.settings import get_model_from_config, parse_args_inference
 from msst.utils.model_utils import bigshifts_wrapper
-from msst.utils.model_utils import prefer_target_instrument, apply_tta, load_start_checkpoint
+from msst.utils.model_utils import prefer_target_instrument, apply_tta, load_start_checkpoint, compile_model, half_model
 
 import warnings
 
 warnings.filterwarnings("ignore")
+
+
+def validate_selected_instruments(
+    config: dict,
+    selected_instruments: list[str],
+    extract_instrumental: bool
+) -> None:
+    """
+    Raise ValueError if any selected instrument is not produced by this config.
+
+    'instrumental' counts as available when extract_instrumental is set.
+    Only the config is needed, so this can run before the model is loaded.
+    """
+    available: list[str] = prefer_target_instrument(config)[:]
+    if extract_instrumental and "instrumental" not in available:
+        available.append("instrumental")
+    unknown = [instr for instr in selected_instruments if instr not in available]
+    if unknown:
+        raise ValueError(f"Unknown instruments: {unknown}. Available: {available}")
 
 
 def run_folder(
@@ -31,7 +49,8 @@ def run_folder(
     args: "argparse.Namespace",
     config: dict,
     device: "torch.device",
-    verbose: bool = False
+    verbose: bool = False,
+    selected_instruments: list[str] | None = None
 ) -> None:
     """
     Process a folder of audio files for source separation.
@@ -48,14 +67,18 @@ def run_folder(
         Device for model inference (CPU or CUDA).
     verbose : bool, optional
         If True, prints detailed information during processing. Default is False.
+    selected_instruments : list[str] | None, optional
+        Write only these instruments ('instrumental' is allowed with --extract_instrumental).
+        Default is None, which uses `args.instruments` if set, otherwise writes all instruments.
     """
 
     start_time = time.time()
     model.eval()
 
     # Recursively collect all files from input directory
+    # (escape the folder so names like "Album [2024]" are not treated as glob patterns)
     mixture_paths = sorted(
-        glob.glob(os.path.join(args.input_folder, "**/*.*"), recursive=True)
+        glob.glob(os.path.join(glob.escape(args.input_folder), "**/*.*"), recursive=True)
     )
     mixture_paths = [p for p in mixture_paths if os.path.isfile(p)]
 
@@ -64,6 +87,10 @@ def run_folder(
     print(f"Total files found: {len(mixture_paths)}. Using sample rate: {sample_rate}")
 
     instruments: list[str] = prefer_target_instrument(config)[:]
+    if selected_instruments is None:
+        selected_instruments = getattr(args, "instruments", None)
+    if selected_instruments is not None:
+        validate_selected_instruments(config, selected_instruments, args.extract_instrumental)
     os.makedirs(args.store_dir, exist_ok=True)
 
     # Wrap paths with progress bar if not in verbose mode
@@ -84,7 +111,7 @@ def run_folder(
         file_name: str = os.path.splitext(os.path.basename(path))[0]
 
         try:
-            mix, sr = librosa.load(path, sr=sample_rate, mono=False)
+            mix, sr = load_audio(path, sample_rate)
         except Exception as e:
             print(f"Cannot read track: {format(path)}")
             print(f"Error message: {str(e)}")
@@ -129,6 +156,12 @@ def run_folder(
                 pbar=detailed_pbar
             )
 
+        # Denormalize output audio if normalization was applied
+        if "normalize" in config.inference:
+            if config.inference["normalize"] is True:
+                for key in waveforms_orig:
+                    waveforms_orig[key] = denormalize_audio(waveforms_orig[key], norm_params)
+
         # Extract instrumental track if requested
         if args.extract_instrumental:
             instr = "vocals" if "vocals" in instruments else instruments[0]
@@ -137,12 +170,9 @@ def run_folder(
                 instruments.append("instrumental")
 
         for instr in instruments:
+            if selected_instruments is not None and instr not in selected_instruments:
+                continue
             estimates = waveforms_orig[instr]
-
-            # Denormalize output audio if normalization was applied
-            if "normalize" in config.inference:
-                if config.inference["normalize"] is True:
-                    estimates = denormalize_audio(estimates, norm_params)
 
             peak: float = float(np.abs(estimates).max())
             if peak <= 1.0 and args.pcm_type != 'FLOAT':
@@ -150,7 +180,7 @@ def run_folder(
             else:
                 codec = "wav"
 
-            subtype = args.pcm_type
+            subtype = args.pcm_type if peak <= 1.0 else 'FLOAT'
 
             # Generate output directory structure using relative paths
             dirnames, fname = format_filename(
@@ -211,11 +241,24 @@ def proc_folder(dict_args):
     model, config = get_model_from_config(args.model_type, args.config_path)
     if 'model_type' in config.training:
         args.model_type = config.training.model_type
+    # Fail on a typo in --instruments before spending time on loading the checkpoint
+    if args.instruments is not None:
+        validate_selected_instruments(config, args.instruments, args.extract_instrumental)
     if args.start_check_point:
         checkpoint = torch.load(args.start_check_point, weights_only=False, map_location='cpu')
-        load_start_checkpoint(args, model, checkpoint, type_='inference')
+        load_start_checkpoint(args, model, checkpoint, type_='inference', config=config)
+    if args.lora_checkpoint_peft:
+        from peft import PeftModel
+        model = PeftModel.from_pretrained(model, args.lora_checkpoint_peft)
+        model = model.merge_and_unload()
 
     print("Instruments: {}".format(config.training.instruments))
+
+    if getattr(args, 'half', False):
+        if device.startswith('cuda'):
+            model = half_model(model, config)
+        else:
+            print('Warning: --half is supported only for CUDA, ignore it')
 
     # in case multiple CUDA GPUs are used and --device_ids arg is passed
     if isinstance(args.device_ids, list) and len(args.device_ids) > 1 and not args.force_cpu:
@@ -223,9 +266,15 @@ def proc_folder(dict_args):
 
     model = model.to(device)
 
+    if args.compile:
+        if isinstance(model, nn.DataParallel) or device in ("cpu", "mps"):
+            print('Warning: --compile is supported only for single CUDA GPU, ignore it')
+        else:
+            model = compile_model(model.eval())
+
     print("Model load time: {:.2f} sec".format(time.time() - model_load_start_time))
 
-    run_folder(model, args, config, device, verbose=True)
+    run_folder(model, args, config, device, verbose=True, selected_instruments=args.instruments)
 
 
 if __name__ == "__main__":

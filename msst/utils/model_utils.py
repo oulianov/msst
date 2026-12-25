@@ -10,9 +10,112 @@ import torch
 import torch.nn as nn
 from ml_collections import ConfigDict
 from torch.optim import Adam, AdamW, SGD, RAdam, RMSprop
+from torch.optim.swa_utils import AveragedModel
 from tqdm.auto import tqdm
 from typing import Dict, List, Tuple, Any, Union, Optional
 import torch.distributed as dist
+import shutil
+
+
+def compile_model(model: torch.nn.Module, inplace: bool = False) -> torch.nn.Module:
+    """
+    Use torch.compile for faster inference and training (fuses elementwise ops: norms, rotary, gates, casts).
+
+    For roformer-like models (layers + band_split + mask_estimators) submodules are compiled in place:
+    all transformer blocks share one compiled graph, so compilation takes seconds instead of minutes
+    (whole-model compile is only ~4% faster but needs ~1.5 min of tracing on every run).
+    Shapes are static: demix pads every batch to `inference.batch_size`, so there are no recompilations.
+    inplace=True compiles other models in place too (state_dict keys stay the same, needed for training).
+    Don't use it with DataParallel: replicas share the compiled function bound to the original module,
+    so they would silently run the weights of the GPU 0 copy.
+    """
+    # triton builds its helper module with the compiler from CC env var; if it points to a missing
+    # executable (e.g. "cc -mavx2" on Windows), drop it so triton uses its bundled TinyCC / MSVC
+    cc = os.environ.get("CC")
+    if cc and shutil.which(cc.split()[0]) is None:
+        print(f"torch.compile: CC='{cc}' not found, ignore it for triton")
+        os.environ.pop("CC")
+
+    # persistent on-disk cache of compiled graphs and triton kernels (separate entries for each GPU arch),
+    # so only the first run compiles from scratch. Can be overridden by setting env vars before the run.
+    # Some imports already fill TORCHINDUCTOR_CACHE_DIR with torch default (temp dir), so replace the default too
+    from torch._inductor.runtime.cache_dir_utils import default_cache_dir
+    if os.environ.get("TORCHINDUCTOR_CACHE_DIR") in (None, default_cache_dir()):
+        code_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        os.environ["TORCHINDUCTOR_CACHE_DIR"] = code_root + '/.torch_compile_cache'
+    os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
+    print(f"torch.compile cache dir: {os.environ['TORCHINDUCTOR_CACHE_DIR']}")
+
+    if all(hasattr(model, name) for name in ("layers", "band_split", "mask_estimators")):
+        print("Use torch.compile for model submodules (first batch will be slower due to compilation)")
+        for layer in model.layers:
+            for block in layer:
+                block.compile(dynamic=False)
+        model.band_split.compile(dynamic=False)
+        for mask_estimator in model.mask_estimators:
+            mask_estimator.compile(dynamic=False)
+        model.compiled_submodules = True
+        return model
+
+    print("Use torch.compile for model (first batch will be slow due to compilation)")
+    if inplace:
+        model.compile(dynamic=False)
+        model.compiled_submodules = True
+        return model
+    return torch.compile(model, dynamic=False)
+
+
+def half_model(model: torch.nn.Module, config: ConfigDict) -> torch.nn.Module:
+    """
+    Run the network of roformer-like models (band_split -> layers -> mask_estimators) in pure fp16 for inference.
+
+    Instead of autocast (use_amp) the weights and all activations of the network are fp16: no per-op casts and
+    the residual stream / norms work on fp16 tensors (BS-Roformer 6 stems on A6000 with torch.compile:
+    ~2% faster, ~6% less VRAM, same SDR).
+    STFT / iSTFT stay in fp32: the band split input is cast to fp16 and the masks are cast back to fp32.
+    Rotary embeddings stay in fp32: angles = position * freq lose precision in fp16 for positions above ~1000
+    (-0.015 dB in fp16, totally broken output in bf16).
+    Sets config.training.use_amp = False, so demix doesn't wrap the model into autocast.
+    Call before compile_model / DataParallel. Other models are returned unchanged.
+    """
+    if not all(hasattr(model, name) for name in ("layers", "band_split", "mask_estimators")):
+        print("Warning: --half is supported only for roformer-like models (band_split, layers, mask_estimators), ignore it")
+        return model
+
+    print("Use fp16 for model network (STFT / iSTFT and rotary embeddings stay in fp32)")
+    for name in ("band_split", "layers", "final_norm", "mask_estimators"):
+        if hasattr(model, name):
+            getattr(model, name).half()
+
+    try:
+        from rotary_embedding_torch import RotaryEmbedding
+        for m in model.modules():
+            if isinstance(m, RotaryEmbedding):
+                m.float()
+    except ImportError:
+        pass
+
+    model.band_split.register_forward_pre_hook(_half_input_hook)
+    for mask_estimator in model.mask_estimators:
+        mask_estimator.register_forward_hook(_float_output_hook)
+
+    config.training.use_amp = False
+    return model
+
+
+# module-level hooks (not lambdas), so a half model can be pickled for multi-GPU validation processes
+def _half_input_hook(module, args):
+    return (args[0].half(),) + tuple(args[1:])
+
+
+def _float_output_hook(module, args, output):
+    return output.float()
+
+
+def is_compiled_model(model: torch.nn.Module) -> bool:
+    model = getattr(model, "module", model)  # DDP / DataParallel wrapper
+    return hasattr(model, "_orig_mod") or getattr(model, "compiled_submodules", False)
+
 
 def bigshifts_wrapper(
     config: ConfigDict,
@@ -22,7 +125,7 @@ def bigshifts_wrapper(
     model_type: str,
     pbar: bool = False,
     bigshifts: int = 1
-) -> Union[Dict[str, np.ndarray], np.ndarray]:
+) -> Dict[str, np.ndarray]:
     """BigShifts wrapper for inference-time demixing."""
 
     should_print = not dist.is_initialized() or dist.get_rank() == 0
@@ -46,24 +149,12 @@ def bigshifts_wrapper(
         shifted_mix = np.concatenate((mix[:, -shift:], mix[:, :-shift]), axis=-1)
         sources = demix(config, model, shifted_mix, device, model_type, pbar)
 
-        if isinstance(sources, dict):
-            unshifted = {
-                k: np.concatenate((v[..., shift:], v[..., :shift]), axis=-1)
-                for k, v in sources.items()
-            }
-            results.append(unshifted)
-        elif isinstance(sources, np.ndarray):
-            unshifted = np.concatenate((sources[..., shift:], sources[..., :shift]), axis=-1)
-            results.append(unshifted)
-        else:
-            raise ValueError("Unsupported return type from demix")
+        results.append({
+            k: np.concatenate((v[..., shift:], v[..., :shift]), axis=-1)
+            for k, v in sources.items()
+        })
 
-    if isinstance(results[0], dict):
-        avg_result = {}
-        for k in results[0]:
-            avg_result[k] = np.mean([r[k] for r in results], axis=0)
-        return avg_result
-    return np.mean(results, axis=0)
+    return {k: np.mean([r[k] for r in results], axis=0) for k in results[0]}
 
 
 def demix(
@@ -73,7 +164,7 @@ def demix(
     device: torch.device,
     model_type: str,
     pbar: bool = False
-) -> Union[Dict[str, np.ndarray], np.ndarray]:
+) -> Dict[str, np.ndarray]:
     """
     Perform audio source separation with a given model.
 
@@ -93,11 +184,8 @@ def demix(
             processing. Defaults to False.
 
     Returns:
-        Union[Dict[str, np.ndarray], np.ndarray]:
-            - Dictionary mapping instrument names to separated waveforms if
-              multiple instruments are predicted.
-            - NumPy array of separated audio if only a single instrument is
-              present (Demucs mode).
+        Dict[str, np.ndarray]: Dictionary mapping instrument names to
+        separated waveforms.
     """
 
     should_print = not dist.is_initialized() or dist.get_rank() == 0
@@ -112,12 +200,18 @@ def demix(
 
     if model_type == 'htdemucs':
         mode = 'demucs'
+        num_instruments = len(config.training.instruments)
     else:
         mode = 'generic'
+        num_instruments = len(prefer_target_instrument(config))
+
+    # keep whole track and accumulators on GPU (avoids per chunk transfers and slow CPU accumulation)
+    acc_device = _get_accumulation_device(device, (num_instruments + 1) * mix.numel() * 4 * 1.5)
+    mix = mix.to(acc_device)
+
     # Define processing parameters based on the mode
     if mode == 'demucs':
         chunk_size = config.training.samplerate * config.training.segment
-        num_instruments = len(config.training.instruments)
         num_overlap = config.inference.num_overlap
         step = chunk_size // num_overlap
     else:
@@ -125,28 +219,31 @@ def demix(
             chunk_size = config.inference.chunk_size
         else:
             chunk_size = config.audio.chunk_size
-        num_instruments = len(prefer_target_instrument(config))
         num_overlap = config.inference.num_overlap
 
         fade_size = chunk_size // 10
         step = chunk_size // num_overlap
         border = chunk_size - step
         length_init = mix.shape[-1]
-        windowing_array = _getWindowingArray(chunk_size, fade_size)
+        windowing_array = _getWindowingArray(chunk_size, fade_size).to(acc_device)
         # Add padding for generic mode to handle edge artifacts
         if length_init > 2 * border and border > 0:
             mix = nn.functional.pad(mix, (border, border), mode="reflect")
 
     batch_size = config.inference.batch_size
+    pad_batch = is_compiled_model(model)
 
     use_amp = getattr(config.training, 'use_amp', True)
+    from msst.utils.settings import get_amp_dtype
 
-    with torch.cuda.amp.autocast(enabled=use_amp):
-        with torch.inference_mode():
-            # Initialize result and counter tensors
+    with torch.autocast(device_type='cuda', dtype=get_amp_dtype(config), enabled=use_amp):
+        # no_grad, not inference_mode: during training validation the model fills its lazy caches
+        # (rotary 'cached_freqs'), and inference tensors there break the next compiled training backward
+        with torch.no_grad():
+            # Initialize result and counter tensors (counter is the same for all instruments and channels)
             req_shape = (num_instruments,) + mix.shape
-            result = torch.zeros(req_shape, dtype=torch.float32)
-            counter = torch.zeros(req_shape, dtype=torch.float32)
+            result = torch.zeros(req_shape, dtype=torch.float32, device=acc_device)
+            counter = torch.zeros(mix.shape[-1], dtype=torch.float32, device=acc_device)
 
             i = 0
             batch_data = []
@@ -175,22 +272,27 @@ def demix(
                 # Process batch if it's full or the end is reached
                 if len(batch_data) >= batch_size or i >= mix.shape[1]:
                     arr = torch.stack(batch_data, dim=0)
-                    x = model(arr)
-
-                    if mode == "generic":
-                        window = windowing_array.clone() # using clone() fixes the clicks at chunk edges when using batch_size=1
-                        if i - step == 0:  # First audio chunk, no fadein
-                            window[:fade_size] = 1
-                        elif i >= mix.shape[1]:  # Last audio chunk, no fadeout
-                            window[-fade_size:] = 1
+                    if pad_batch and arr.shape[0] < batch_size:
+                        # keep batch shape constant for compiled model (avoid recompilation)
+                        arr = nn.functional.pad(arr, (0, 0, 0, 0, 0, batch_size - arr.shape[0]))
+                    x = model(arr).to(acc_device, torch.float32)
+                    if x.ndim == 3 and model_type in ("bs_roformer_official", "mel_roformer_official"):
+                        x = x.unsqueeze(1)
 
                     for j, (start, seg_len) in enumerate(batch_locations):
                         if mode == "generic":
-                            result[..., start:start + seg_len] += x[j, ..., :seg_len].cpu() * window[..., :seg_len]
-                            counter[..., start:start + seg_len] += window[..., :seg_len]
+                            first = start == 0
+                            last = start + step >= mix.shape[1]
+                            window = windowing_array.clone() if fade_size and (first or last) else windowing_array
+                            if fade_size and first:
+                                window[:fade_size] = 1
+                            if fade_size and last:
+                                window[-fade_size:] = 1
+                            result[..., start:start + seg_len] += x[j, ..., :seg_len] * window[..., :seg_len]
+                            counter[start:start + seg_len] += window[..., :seg_len]
                         else:
-                            result[..., start:start + seg_len] += x[j, ..., :seg_len].cpu()
-                            counter[..., start:start + seg_len] += 1.0
+                            result[..., start:start + seg_len] += x[j, ..., :seg_len]
+                            counter[start:start + seg_len] += 1.0
 
                     batch_data.clear()
                     batch_locations.clear()
@@ -202,27 +304,23 @@ def demix(
                 progress_bar.close()
 
             # Compute final estimated sources
-            estimated_sources = result / counter
-            estimated_sources = estimated_sources.cpu().numpy()
-            np.nan_to_num(estimated_sources, copy=False, nan=0.0)
+            estimated_sources = result.div_(counter)
 
             # Remove padding for generic mode
             if mode == "generic":
                 if length_init > 2 * border and border > 0:
                     estimated_sources = estimated_sources[..., border:-border]
 
-    # Return the result as a dictionary or a single array
+            # nan_to_num on accumulation device (GPU) is much faster than numpy on CPU (~0.1 sec for a 1 min track)
+            estimated_sources = estimated_sources.nan_to_num_(nan=0.0).cpu().numpy()
+
+    # Return the result as a dictionary
     if mode == "demucs":
         instruments = config.training.instruments
     else:
         instruments = prefer_target_instrument(config)
 
-    ret_data = {k: v for k, v in zip(instruments, estimated_sources)}
-
-    if mode == "demucs" and num_instruments <= 1:
-        return estimated_sources
-    else:
-        return ret_data
+    return {k: v for k, v in zip(instruments, estimated_sources)}
 
 
 def initialize_model_and_device(model: torch.nn.Module, device_ids: List[int]) ->\
@@ -305,7 +403,12 @@ def get_optimizer(config: ConfigDict, model: torch.nn.Module) -> torch.optim.Opt
     elif name_optimizer == 'rmsprop':
         optimizer = RMSprop(model.parameters(), lr=config.training.lr, **optim_params)
     elif name_optimizer == 'prodigy':
-        from prodigyopt import Prodigy
+        # In-repo multi-tensor version of prodigyopt 1.1.2 (same math and checkpoint state, much faster step);
+        # prodigyopt itself is only needed for FSDP
+        if optim_params.get('fsdp_in_use', False):
+            from prodigyopt import Prodigy
+        else:
+            from msst.utils.prodigy import Prodigy
         # you can choose weight decay value based on your problem, 0 by default
         # We recommend using lr=1.0 (default) for all networks.
         optimizer = Prodigy(model.parameters(), lr=config.training.lr, **optim_params)
@@ -394,12 +497,12 @@ def apply_tta(
     config,
     model: torch.nn.Module,
     mix: torch.Tensor,
-    waveforms_orig: Union[dict[str, np.ndarray], np.ndarray],
+    waveforms_orig: Dict[str, np.ndarray],
     device: torch.device,
     model_type: str,
     bigshifts: int = 1,
     pbar: bool = False
-) -> Union[dict[str, np.ndarray], np.ndarray]:
+) -> Dict[str, np.ndarray]:
     """
     Enhance source separation results using Test-Time Augmentation (TTA).
 
@@ -445,6 +548,21 @@ def apply_tta(
         waveforms_orig[el] /= len(track_proc_list) + 1
 
     return waveforms_orig
+
+
+def _get_accumulation_device(device: Union[torch.device, str], required_bytes: float) -> torch.device:
+    """
+    Choose device to store the whole track and overlap-add accumulators in demix.
+
+    Use the CUDA device if the buffers take less than half of its available memory
+    (free + cached by PyTorch allocator), otherwise fall back to CPU (e.g. for very long tracks).
+    """
+    device = torch.device(device)
+    if device.type != 'cuda':
+        return torch.device('cpu')
+    free, _ = torch.cuda.mem_get_info(device)
+    available = free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+    return device if required_bytes < 0.5 * available else torch.device('cpu')
 
 
 def _getWindowingArray(window_size: int, fade_size: int) -> torch.Tensor:
@@ -504,6 +622,29 @@ def prefer_target_instrument(config: ConfigDict) -> List[str]:
         return config.training.instruments
 
 
+def strip_compile_prefix(state_dict: dict) -> dict:
+    """
+    Remove the `_orig_mod.` parts that torch.compile (not in place) adds to state_dict keys,
+    e.g. "blocks.0._orig_mod.time_block.norm1.scale" -> "blocks.0.time_block.norm1.scale".
+    Without it such checkpoints load silently without these weights in train mode and fail in valid mode.
+    """
+    if not any('_orig_mod.' in k for k in state_dict):
+        return state_dict
+    return {k.replace('_orig_mod.', ''): v for k, v in state_dict.items()}
+
+
+def unwrap_release_checkpoint(checkpoint: dict) -> dict:
+    """
+    Return the state dict of a DeFormer release checkpoint, or `checkpoint` unchanged.
+
+    DeFormer releases (https://huggingface.co/facebook/DeFormer) are saved as
+    {"format_version": 1, "config": {...}, "model": state_dict}.
+    """
+    if isinstance(checkpoint, dict) and 'format_version' in checkpoint and isinstance(checkpoint.get('model'), dict):
+        return checkpoint['model']
+    return checkpoint
+
+
 def load_not_compatible_weights(model: torch.nn.Module, old_model: dict, verbose: bool = False) -> None:
     """
     Load a possibly incompatible state dict into `model` with best-effort matching.
@@ -535,7 +676,10 @@ def load_not_compatible_weights(model: torch.nn.Module, old_model: dict, verbose
     if 'model_state_dict' in old_model:
         # Fix for full_check_point
         old_model = old_model['model_state_dict']
+    old_model = unwrap_release_checkpoint(old_model)
+    old_model = strip_compile_prefix(old_model)
 
+    missing, skipped, resized = [], [], []
     for el in new_model:
         if el in old_model:
             if should_print:
@@ -545,9 +689,12 @@ def load_not_compatible_weights(model: torch.nn.Module, old_model: dict, verbose
                     print('Action: Just copy weights!')
                 new_model[el] = old_model[el]
             else:
-                if len(new_model[el].shape) != len(old_model[el].shape) and should_print:
-                    print('Action: Different dimension! Too lazy to write the code... Skip it')
+                if len(new_model[el].shape) != len(old_model[el].shape):
+                    skipped.append(el)
+                    if should_print:
+                        print('Action: Different dimension! Too lazy to write the code... Skip it')
                 else:
+                    resized.append(el)
                     if should_print:
                         print(f'Shape is different: {tuple(new_model[el].shape)} != {tuple(old_model[el].shape)}')
                     ln = len(new_model[el].shape)
@@ -568,11 +715,41 @@ def load_not_compatible_weights(model: torch.nn.Module, old_model: dict, verbose
                     max_matrix = torch.from_numpy(max_matrix)
                     new_model[el] = max_matrix[slices_new]
         else:
+            missing.append(el)
             if should_print:
                 print(f'Match not found for {el}!')
     model.load_state_dict(
         new_model
     )
+    report_partial_load(new_model, old_model, missing, skipped, resized)
+
+
+def report_partial_load(new_model: dict, old_model: dict, missing: List[str], skipped: List[str],
+                        resized: List[str], max_names: int = 5) -> None:
+    """
+    Warn (rank 0, always, not only with verbose) when the tolerant load did not copy every tensor of the model:
+    otherwise training silently starts from random weights for these layers (e.g. a "module." prefix
+    from DataParallel or another naming scheme in the checkpoint).
+    """
+    if dist.is_initialized() and dist.get_rank() != 0:
+        return
+    unused = [k for k in old_model if k not in new_model]
+    if not (missing or skipped or resized or unused):
+        return
+
+    def names(keys):
+        return ', '.join(keys[:max_names]) + (f', ... (+{len(keys) - max_names})' if len(keys) > max_names else '')
+
+    loaded = len(new_model) - len(missing) - len(skipped)
+    print(f'Warning: checkpoint loaded partially: {loaded}/{len(new_model)} model tensors taken from it')
+    if missing:
+        print(f'  Not found in checkpoint, left as initialized: {len(missing)}: {names(missing)}')
+    if skipped:
+        print(f'  Different number of dimensions, left as initialized: {len(skipped)}: {names(skipped)}')
+    if resized:
+        print(f'  Different shape, zero-padded/cropped: {len(resized)}: {names(resized)}')
+    if unused:
+        print(f'  Checkpoint tensors not used by the model: {len(unused)}: {names(unused)}')
 
 
 def load_lora_weights(model: torch.nn.Module, lora_path: str, device: str = 'cpu') -> None:
@@ -580,6 +757,8 @@ def load_lora_weights(model: torch.nn.Module, lora_path: str, device: str = 'cpu
     Load LoRA weights into a model.
     This function updates the given model with LoRA-specific weights from the specified checkpoint file.
     It does not require the checkpoint to match the model's full state dictionary, as only LoRA layers are updated.
+    Accepts a bare LoRA state dict or a train.py checkpoint (weights under 'model_state_dict'), and strips the
+    'module.' prefix that DataParallel/DDP runs leave on the keys. The LoRA layers must already be bound.
 
     Parameters:
     ----------
@@ -594,15 +773,49 @@ def load_lora_weights(model: torch.nn.Module, lora_path: str, device: str = 'cpu
     -------
     None
         The model is updated in place.
+
+    Raises:
+    ------
+    RuntimeError
+        If the file has no LoRA weights, some of its weights have no matching layer in the model,
+        or some LoRA layers of the model get no weights from it.
     """
-    lora_state_dict = torch.load(lora_path, map_location=device)
-    model.load_state_dict(lora_state_dict, strict=False)
+    lora_state_dict = torch.load(lora_path, map_location=device, weights_only=False)
+    if 'model_state_dict' in lora_state_dict:
+        # Checkpoints saved by train.py keep the LoRA weights under 'model_state_dict'
+        lora_state_dict = lora_state_dict['model_state_dict']
+    # DataParallel/DDP runs save the keys with a 'module.' prefix
+    lora_state_dict = {k.removeprefix('module.'): v for k, v in lora_state_dict.items()}
+    if not any('lora_' in k for k in lora_state_dict):
+        raise RuntimeError(f"No LoRA weights found in {lora_path}.")
+    result = model.load_state_dict(lora_state_dict, strict=False)
+    if result.unexpected_keys:
+        raise RuntimeError(
+            f"{len(result.unexpected_keys)} weights in {lora_path} have no matching layer in the model "
+            f"(e.g. {result.unexpected_keys[0]}). Check that the 'lora' section of the config matches the one used in training."
+        )
+    missing_lora_keys = [k for k in result.missing_keys if 'lora_' in k]
+    if missing_lora_keys:
+        raise RuntimeError(
+            f"{len(missing_lora_keys)} LoRA weights of the model are not in {lora_path} "
+            f"(e.g. {missing_lora_keys[0]}). Check that the LoRA checkpoint was trained with this model and config."
+        )
 
 
 def get_lora(args, config, model):
+    should_print = not dist.is_initialized() or dist.get_rank() == 0
+    # train.py only applies a LoRA checkpoint when LoRA training is on
+    if args.lora_checkpoint_loralib and not args.train_lora_loralib and should_print:
+        print('Warning: --lora_checkpoint_loralib only works together with --train_lora_loralib, ignore it')
+    if args.lora_checkpoint_peft and not args.train_lora_peft and should_print:
+        print('Warning: --lora_checkpoint_peft only works together with --train_lora_peft, ignore it')
     if args.train_lora_loralib:
         import loralib as lora
         model = bind_lora_to_model(config, model)
+        if args.lora_checkpoint_loralib:
+            if should_print:
+                print(f"Loading LoRA weights from: {args.lora_checkpoint_loralib}")
+            load_lora_weights(model, args.lora_checkpoint_loralib)
         lora.mark_only_lora_as_trainable(model)
     if args.train_lora_peft:
         if args.lora_checkpoint_peft:
@@ -623,7 +836,8 @@ def get_lora(args, config, model):
 def load_start_checkpoint(args: argparse.Namespace,
                           model: torch.nn.Module,
                           old_model,
-                          type_: str = 'train') -> None:
+                          type_: str = 'train',
+                          config=None) -> None:
     """
     Load an initial checkpoint into `model`.
 
@@ -631,13 +845,15 @@ def load_start_checkpoint(args: argparse.Namespace,
     checkpoint dict) via `load_not_compatible_weights`, allowing partial shape mismatches.
     For other modes, loads a strict state dict from `args.start_check_point`, with special
     handling for HTDemucs/Apollo checkpoints (keys under "state"/"state_dict"). If
-    `args.lora_checkpoint` is set, LoRA weights are applied after the base load.
+    `args.lora_checkpoint_loralib` is set, LoRA layers are bound using `config` and their
+    weights are applied after the base load (for training this is done in `get_lora`).
 
     Args:
-        args: Namespace with at least `start_check_point`, `model_type`, and optionally `lora_checkpoint`.
+        args: Namespace with at least `start_check_point`, `model_type`, and optionally `lora_checkpoint_loralib`.
         model: Target PyTorch module to receive weights.
         old_model: Source weights for tolerant loading in train mode (state dict or checkpoint dict).
         type_: Loading strategy; "train" uses tolerant loading, otherwise strict loading from path.
+        config: Model config; its 'lora' section is needed when `args.lora_checkpoint_loralib` is set.
 
     Returns:
         None
@@ -650,7 +866,7 @@ def load_start_checkpoint(args: argparse.Namespace,
         if not args.load_only_compatible_weights:
             load_not_compatible_weights(model, old_model, verbose=False)
         else:
-            model.load_state_dict(torch.load(args.start_check_point))
+            model.load_state_dict(strip_compile_prefix(torch.load(args.start_check_point)))
     else:
         device = 'cpu'
         if args.model_type in ['htdemucs', 'apollo']:
@@ -671,11 +887,16 @@ def load_start_checkpoint(args: argparse.Namespace,
             if 'model_state_dict' in old_model:
                 # Fix for full_check_point
                 old_model = old_model['model_state_dict']
-        model.load_state_dict(old_model)
+            old_model = unwrap_release_checkpoint(old_model)
+        model.load_state_dict(strip_compile_prefix(old_model))
 
-    if args.lora_checkpoint_loralib:
+    if args.lora_checkpoint_loralib and type_ != 'train':
         if should_print:
             print(f"Loading LoRA weights from: {args.lora_checkpoint_loralib}")
+        if config is None:
+            raise ValueError("load_start_checkpoint needs the model config to bind LoRA layers for --lora_checkpoint_loralib")
+        # The LoRA layers have to exist before their weights can be loaded
+        bind_lora_to_model(config, model)
         load_lora_weights(model, args.lora_checkpoint_loralib)
 
 
@@ -686,7 +907,7 @@ def bind_lora_to_model(config: Dict[str, Any], model: nn.Module) -> nn.Module:
     Parameters:
     ----------
     config : Dict[str, Any]
-        Configuration containing parameters for LoRA. It should include a 'lora' key with parameters for `MergedLinear`.
+        Configuration containing parameters for LoRA. It should include a 'lora' key with parameters for `lora.Linear`.
     model : nn.Module
         The original model in which the layers will be replaced.
 
@@ -727,6 +948,8 @@ def bind_lora_to_model(config: Dict[str, Any], model: nn.Module) -> nn.Module:
                         **config['lora']
                     )
                 )
+                # Keep the pretrained weight/bias (lora_A/lora_B stay at their init)
+                getattr(parent_module, layer_name).load_state_dict(module.state_dict(), strict=False)
                 replaced_layers += 1  # Increment the counter
 
             except Exception as e:
@@ -829,6 +1052,7 @@ def save_weights(
     - In Distributed Data Parallel (DDP), only rank 0 writes the file to avoid conflicts.
     - If `train_lora` is True, saves only LoRA adapter weights (`lora_state_dict`); otherwise saves the full model.
     - Uses `model.module.state_dict()` when the model is wrapped by DDP/DataParallel.
+    - For an EMA `AveragedModel`, saves the weights of the model that it wraps.
     - Stores `epoch` and `best_metric` alongside optimizer/scheduler states.
 
     Args:
@@ -857,6 +1081,11 @@ def save_weights(
         "all_losses": all_losses
     }
 
+    # An EMA copy holds the plain model in .module, without DDP/DataParallel wrapper
+    is_ema = isinstance(model, AveragedModel)
+    if is_ema:
+        model = model.module
+
     # Save model weights
     if args.train_lora_peft:
         model.save_pretrained(store_path + '_lora_')
@@ -864,7 +1093,9 @@ def save_weights(
         import loralib as lora
         checkpoint["model_state_dict"] = lora.lora_state_dict(model)
     else:
-        if dist.is_initialized():
+        if is_ema:
+            checkpoint["model_state_dict"] = model.state_dict()
+        elif dist.is_initialized():
             # In DDP, use .module
             checkpoint["model_state_dict"] = model.module.state_dict()
         else:

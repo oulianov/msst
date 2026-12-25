@@ -4,7 +4,7 @@ from typing import Any, Callable
 
 import numpy as np
 import torch
-from librosa import hz_to_midi, midi_to_hz
+from msst.utils.mel import hz_to_midi, midi_to_hz
 from torch import Tensor
 from torchaudio import functional as taF
 from spafe.fbanks import bark_fbanks

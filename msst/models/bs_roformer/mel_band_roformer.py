@@ -5,7 +5,7 @@ from torch import nn, einsum, tensor, Tensor
 from torch.nn import Module, ModuleList
 import torch.nn.functional as F
 
-from msst.models.bs_roformer.attend import Attend
+from msst.models.bs_roformer.attend import Attend, import_pope
 
 from torch.utils.checkpoint import checkpoint
 
@@ -17,15 +17,7 @@ from rotary_embedding_torch import RotaryEmbedding
 from einops import rearrange, pack, unpack, reduce, repeat
 from einops.layers.torch import Rearrange
 
-from librosa import filters
-
-try:
-    from PoPE_pytorch import PoPE, flash_attn_with_pope
-    _HAS_POPE = True
-except Exception:
-    PoPE = None
-    flash_attn_with_pope = None
-    _HAS_POPE = False
+from msst.utils.mel import mel_filters
 
 # helper functions
 
@@ -138,8 +130,7 @@ class Attention(Module):
         if exists(self.pope_embed):
             if self.sage_attention:
                 raise RuntimeError("sage_attention=True is not supported with PoPE attention.")
-            assert _HAS_POPE, "PoPE requested but PoPE_pytorch is not installed"
-            out = flash_attn_with_pope(
+            out = import_pope().flash_attn_with_pope(
                 q, k, v,
                 pos_emb=self.pope_embed(q.shape[-2]),
                 softmax_scale=self.scale
@@ -385,7 +376,7 @@ class MelBandRoformer(Module):
             ff_dropout=0.1,
             flash_attn=True,
             dim_freqs_in=1025,
-            sample_rate=44100,  # needed for mel filter bank from librosa
+            sample_rate=44100,  # needed for mel filter bank
             stft_n_fft=2048,
             stft_hop_length=512,
             # 10ms at 44100Hz, from sections 4.1, 4.4 in the paper - @faroit recommends // 2 or // 4 for better reconstruction
@@ -427,7 +418,7 @@ class MelBandRoformer(Module):
         )
 
         if use_pope:
-            assert _HAS_POPE, "PoPE requested but PoPE_pytorch is not installed"
+            PoPE = import_pope().PoPE
             time_pope_embed = PoPE(dim=dim_head, heads=heads)
             freq_pope_embed = PoPE(dim=dim_head, heads=heads)
             time_rotary_embed = None
@@ -471,9 +462,9 @@ class MelBandRoformer(Module):
         freqs = torch.stft(torch.randn(1, 4096), **self.stft_kwargs, window=torch.ones(stft_n_fft), return_complex=True).shape[1]
 
         # create mel filter bank
-        # with librosa.filters.mel as in section 2 of paper
+        # as in section 2 of paper
 
-        mel_filter_bank_numpy = filters.mel(sr=sample_rate, n_fft=stft_n_fft, n_mels=num_bands)
+        mel_filter_bank_numpy = mel_filters(sr=sample_rate, n_fft=stft_n_fft, n_mels=num_bands)
 
         mel_filter_bank = torch.from_numpy(mel_filter_bank_numpy)
 
@@ -700,7 +691,7 @@ class MelBandRoformer(Module):
 
         if self.zero_dc:
             # whether to dc filter
-            stft_repr = stft_repr.index_fill(1, tensor(0, device = device), 0.)
+            stft_repr[:, 0] = 0.
 
         recon_audio = torch.istft(stft_repr, **self.stft_kwargs, window=stft_window, return_complex=False,
                                   length=istft_length)
@@ -724,6 +715,9 @@ class MelBandRoformer(Module):
         target = target[..., :recon_audio.shape[-1]]  # protect against lost length on istft
 
         target_sel = target[:, stem_ids]
+
+        if recon_audio.ndim == 3:  # num_stems == 1 squeezed the stem dim above; the loss expects b n s t
+            recon_audio = rearrange(recon_audio, 'b s t -> b 1 s t')
 
         loss = F.l1_loss(recon_audio, target_sel)
 
